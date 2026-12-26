@@ -108,10 +108,11 @@ The script refuses to create a second Admin if an Admin account already exists.
 
 ### Cloudinary
 - Configure `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`.
-- Uploads validate MIME type and file size on the backend via `multer`.
+- Uploads validate MIME type (`JPEG`, `PNG`, `WebP`, `AVIF`) and file size (**max 4 MB** for Vercel Serverless compatibility) on the backend via `multer`.
 
 ### Gemini AI
 - Configure `GEMINI_API_KEY` (and optional `GEMINI_MODEL`, default `gemini-2.5-flash`) exclusively on the backend.
+- Note: `aiRateLimit` (`20 req/min/IP`) uses an in-memory `Map`, which is per-instance in serverless environments like Vercel Functions.
 
 ## Commands
 
@@ -127,8 +128,9 @@ npm run build
 npm run start
 ```
 
-## Deployment
+## Deployment (Vercel Serverless or Node.js)
 
 1. Provision MongoDB Atlas and configure all production environment variables (`NODE_ENV=production`, `DATABASE_URL`, `FRONTEND_URL`, `BACKEND_URL`, `AUTH_JWKS_URL`, `AUTH_ISSUER`, `AUTH_AUDIENCE`, Cloudinary, SSLCOMMERZ, and Gemini keys).
-2. Run `npm run build` and start with `npm run start`.
-3. Run `npm run seed:admin` once to bootstrap the initial Admin account.
+2. For **Vercel**, `vercel.json` routes all requests to `api/index.ts`, which reuses a cached Mongoose connection (`src/config/db.ts`) and delegates to the Express `app` (`src/app.ts`) without calling `app.listen()`.
+3. For standard Node.js hosting, run `npm run build` and start with `npm run start`.
+4. Run `npm run seed:admin` once to bootstrap the initial Admin account.
