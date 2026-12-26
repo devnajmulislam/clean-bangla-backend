@@ -27,6 +27,28 @@ export interface AdminAnalyticsDTO {
     recyclableWeight: number;
     nonRecyclableWeight: number;
   };
+  wasteByCategory: Array<{
+    categoryName: string;
+    collectedWeight: number;
+    recyclableWeight: number;
+    nonRecyclableWeight: number;
+    itemCount: number;
+  }>;
+  areaWiseStats: Array<{
+    areaName: string;
+    totalRequests: number;
+    completedRequests: number;
+    cancelledOrRejected: number;
+    totalCollectedWeight: number;
+  }>;
+  recyclingCenterPerformance: Array<{
+    centerName: string;
+    processedRecords: number;
+    requestCount: number;
+    totalRecyclableWeight: number;
+    totalNonRecyclableWeight: number;
+    totalProcessedWeight: number;
+  }>;
 }
 
 export interface CustomerAnalyticsDTO {
@@ -80,6 +102,9 @@ export const getAdminAnalytics = async (
     paymentAgg,
     monthlyRevAgg,
     userCounts,
+    categoryAgg,
+    areaAgg,
+    centerAgg,
   ] = await Promise.all([
     CollectionRequest.aggregate<{ _id: string; count: number }>([
       { $match: requestMatch },
@@ -166,6 +191,151 @@ export const getAdminAnalytics = async (
       ]);
       return { totalCustomers, activeOperators };
     })(),
+    CollectionRequest.aggregate<{
+      _id: string;
+      categoryName: string;
+      collectedWeight: number;
+      recyclableWeight: number;
+      nonRecyclableWeight: number;
+      itemCount: number;
+    }>([
+      {
+        $match: {
+          ...requestMatch,
+          requestStatus: {
+            $in: ['COLLECTED', 'AWAITING_PAYMENT', 'PAID', 'COMPLETED'],
+          },
+        },
+      },
+      { $unwind: '$wasteItems' },
+      {
+        $group: {
+          _id: { $toString: '$wasteItems.categoryId' },
+          categoryName: { $first: '$wasteItems.categoryName' },
+          collectedWeight: {
+            $sum: { $ifNull: ['$wasteItems.actualWeight', 0] },
+          },
+          recyclableWeight: {
+            $sum: { $ifNull: ['$wasteItems.recyclableWeight', 0] },
+          },
+          nonRecyclableWeight: {
+            $sum: { $ifNull: ['$wasteItems.nonRecyclableWeight', 0] },
+          },
+          itemCount: { $sum: 1 },
+        },
+      },
+      { $sort: { collectedWeight: -1 } },
+    ]),
+    CollectionRequest.aggregate<{
+      _id: string;
+      totalRequests: number;
+      completedRequests: number;
+      cancelledOrRejected: number;
+      totalCollectedWeight: number;
+    }>([
+      { $match: requestMatch },
+      {
+        $group: {
+          _id: {
+            $ifNull: ['$pickupAddress.serviceAreaName', 'Unspecified Area'],
+          },
+          totalRequests: { $sum: 1 },
+          completedRequests: {
+            $sum: {
+              $cond: [{ $eq: ['$requestStatus', 'COMPLETED'] }, 1, 0],
+            },
+          },
+          cancelledOrRejected: {
+            $sum: {
+              $cond: [
+                { $in: ['$requestStatus', ['CANCELLED', 'REJECTED']] },
+                1,
+                0,
+              ],
+            },
+          },
+          totalCollectedWeight: {
+            $sum: {
+              $cond: [
+                {
+                  $in: [
+                    '$requestStatus',
+                    ['COLLECTED', 'AWAITING_PAYMENT', 'PAID', 'COMPLETED'],
+                  ],
+                },
+                { $ifNull: ['$actualTotalWeight', 0] },
+                0,
+              ],
+            },
+          },
+        },
+      },
+      { $sort: { totalRequests: -1 } },
+    ]),
+    CollectionRequest.aggregate<{
+      _id: string;
+      processedRecords: number;
+      requestCount: number;
+      totalRecyclableWeight: number;
+      totalNonRecyclableWeight: number;
+      totalProcessedWeight: number;
+    }>([
+      {
+        $match: {
+          ...requestMatch,
+          requestStatus: { $in: ['PAID', 'COMPLETED'] },
+        },
+      },
+      { $unwind: '$wasteItems' },
+      { $match: { 'wasteItems.processingStatus': 'PROCESSED' } },
+      {
+        $project: {
+          centerName: {
+            $let: {
+              vars: {
+                trimmed: {
+                  $trim: {
+                    input: { $ifNull: ['$wasteItems.recyclingCenter', ''] },
+                  },
+                },
+              },
+              in: {
+                $cond: [
+                  { $gt: [{ $strLenCP: '$$trimmed' }, 0] },
+                  '$$trimmed',
+                  'Unspecified Center',
+                ],
+              },
+            },
+          },
+          recyclableWeight: { $ifNull: ['$wasteItems.recyclableWeight', 0] },
+          nonRecyclableWeight: {
+            $ifNull: ['$wasteItems.nonRecyclableWeight', 0],
+          },
+        },
+      },
+      {
+        $group: {
+          _id: '$centerName',
+          processedRecords: { $sum: 1 },
+          requestIds: { $addToSet: '$_id' },
+          totalRecyclableWeight: { $sum: '$recyclableWeight' },
+          totalNonRecyclableWeight: { $sum: '$nonRecyclableWeight' },
+        },
+      },
+      {
+        $project: {
+          processedRecords: 1,
+          requestCount: { $size: '$requestIds' },
+          totalRecyclableWeight: 1,
+          totalNonRecyclableWeight: 1,
+          totalProcessedWeight: {
+            $add: ['$totalRecyclableWeight', '$totalNonRecyclableWeight'],
+          },
+        },
+      },
+      { $sort: { totalRecyclableWeight: -1 } },
+    ]),
   ]);
 
   const statusMap = new Map(statusAgg.map((s) => [s._id, s.count]));
@@ -213,6 +383,28 @@ export const getAdminAnalytics = async (
       recyclableWeight: totalRecyclableWeight,
       nonRecyclableWeight: totalNonRecyclableWeight,
     },
+    wasteByCategory: categoryAgg.map((c) => ({
+      categoryName: c.categoryName || 'Unknown Category',
+      collectedWeight: roundWeight(c.collectedWeight),
+      recyclableWeight: roundWeight(c.recyclableWeight),
+      nonRecyclableWeight: roundWeight(c.nonRecyclableWeight),
+      itemCount: c.itemCount,
+    })),
+    areaWiseStats: areaAgg.map((a) => ({
+      areaName: a._id || 'Unspecified Area',
+      totalRequests: a.totalRequests,
+      completedRequests: a.completedRequests,
+      cancelledOrRejected: a.cancelledOrRejected,
+      totalCollectedWeight: roundWeight(a.totalCollectedWeight),
+    })),
+    recyclingCenterPerformance: centerAgg.map((rc) => ({
+      centerName: rc._id || 'Unspecified Center',
+      processedRecords: rc.processedRecords,
+      requestCount: rc.requestCount,
+      totalRecyclableWeight: roundWeight(rc.totalRecyclableWeight),
+      totalNonRecyclableWeight: roundWeight(rc.totalNonRecyclableWeight),
+      totalProcessedWeight: roundWeight(rc.totalProcessedWeight),
+    })),
   };
 };
 
