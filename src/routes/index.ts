@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { env } from '../config/env.js';
+import collectionRequestRouter from '../modules/collectionRequest/collectionRequest.route.js';
 import operatorRouter from '../modules/operator/operator.route.js';
 import serviceAreaRouter from '../modules/serviceArea/serviceArea.route.js';
 import userRouter from '../modules/user/user.route.js';
@@ -19,6 +20,7 @@ router.use('/users', userRouter);
 router.use('/operators', operatorRouter);
 router.use('/waste-categories', wasteCategoryRouter);
 router.use('/service-areas', serviceAreaRouter);
+router.use('/collection-requests', collectionRequestRouter);
 
 if (env.NODE_ENV !== 'production') {
   router.use('/auth-test', authTestRouter);
