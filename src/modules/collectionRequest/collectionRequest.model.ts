@@ -23,6 +23,9 @@ export interface IWasteItemSnapshot {
   nonRecyclableWeight: number | null;
   processingStatus: ProcessingStatus;
   processingNotes: string | null;
+  recyclingCenter: string | null;
+  processedAt: Date | null;
+  processedBy: Types.ObjectId | null;
 }
 
 export interface IPickupAddress {
@@ -81,6 +84,9 @@ const wasteItemSnapshotSchema = new Schema<IWasteItemSnapshot>(
       default: 'PENDING',
     },
     processingNotes: { type: String, default: null },
+    recyclingCenter: { type: String, default: null },
+    processedAt: { type: Date, default: null },
+    processedBy: { type: Schema.Types.ObjectId, default: null },
   },
   { _id: false },
 );

@@ -33,5 +33,9 @@ operatorCollectionRequestRouter.patch(
   '/requests/:id/collect',
   operatorRequestController.recordCollection,
 );
+operatorCollectionRequestRouter.patch(
+  '/requests/:id/process',
+  operatorRequestController.processRecycling,
+);
 
 export default operatorCollectionRequestRouter;

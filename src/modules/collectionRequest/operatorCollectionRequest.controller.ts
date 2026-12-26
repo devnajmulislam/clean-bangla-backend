@@ -6,6 +6,7 @@ import sendResponse from '../../utils/sendResponse.js';
 import * as operatorRequestService from './operatorCollectionRequest.service.js';
 import {
   listOperatorRequestsQuerySchema,
+  processRecyclingSchema,
   recordCollectionSchema,
   schedulePickupSchema,
 } from './operatorCollectionRequest.validation.js';
@@ -159,6 +160,38 @@ export const recordCollection = catchAsync(
       statusCode: 200,
       success: true,
       message: 'Collection recorded successfully',
+      data: updated,
+    });
+  },
+);
+
+export const processRecycling = catchAsync(
+  async (req: Request, res: Response) => {
+    if (!req.user) {
+      throw new AppError(401, 'Authentication required');
+    }
+
+    const parsed = processRecyclingSchema.safeParse(req.body);
+    if (!parsed.success) {
+      throw new AppError(
+        400,
+        parsed.error.issues[0]?.message ?? 'Invalid recycling processing data',
+      );
+    }
+
+    const updated = await operatorRequestService.processRecycling(
+      req.user.id,
+      getParamId(req),
+      parsed.data,
+    );
+
+    sendResponse(res, {
+      statusCode: 200,
+      success: true,
+      message:
+        updated.requestStatus === 'COMPLETED'
+          ? 'All categories processed and request completed'
+          : 'Category recycling details saved',
       data: updated,
     });
   },

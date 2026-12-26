@@ -17,6 +17,7 @@ import {
 import type { SafeUserSummary } from './adminCollectionRequest.service.js';
 import type {
   ListOperatorRequestsQuery,
+  ProcessRecyclingInput,
   RecordCollectionInput,
   SchedulePickupInput,
 } from './operatorCollectionRequest.validation.js';
@@ -49,6 +50,8 @@ export interface OperatorCollectionRequestDTO {
     nonRecyclableWeight: number | null;
     processingStatus: string;
     processingNotes: string | null;
+    recyclingCenter: string | null;
+    processedAt: Date | null;
   }>;
   pickupAddress: {
     addressDetails: string;
@@ -144,6 +147,8 @@ function toOperatorDTO(
       nonRecyclableWeight: item.nonRecyclableWeight,
       processingStatus: item.processingStatus,
       processingNotes: item.processingNotes,
+      recyclingCenter: item.recyclingCenter ?? null,
+      processedAt: item.processedAt ?? null,
     })),
     pickupAddress: {
       addressDetails: doc.pickupAddress.addressDetails,
@@ -575,4 +580,172 @@ export const recordCollection = async (
   });
 
   return getOperatorRequestById(operatorId, String(finalDoc._id));
+};
+
+export const processRecycling = async (
+  operatorId: string,
+  requestId: string,
+  payload: ProcessRecyclingInput,
+): Promise<OperatorCollectionRequestDetailsDTO> => {
+  const operatorObjectId = parseObjectId(operatorId, 'operator ID');
+  const requestObjectId = parseObjectId(requestId, 'request ID');
+
+  const existing = await CollectionRequest.findById(requestObjectId);
+  if (!existing) {
+    throw new AppError(404, 'Collection request not found');
+  }
+
+  if (
+    !existing.assignedOperatorId ||
+    String(existing.assignedOperatorId) !== String(operatorObjectId)
+  ) {
+    throw new AppError(
+      403,
+      'Forbidden: this collection request is not assigned to you',
+    );
+  }
+
+  if (existing.paymentStatus !== 'PAID' || existing.requestStatus !== 'PAID') {
+    throw new AppError(
+      400,
+      `Cannot process recycling for request with status ${existing.requestStatus} and paymentStatus ${existing.paymentStatus}. Request must be PAID.`,
+    );
+  }
+
+  const itemMap = new Map(
+    existing.wasteItems.map((w) => [String(w.categoryId), w]),
+  );
+
+  for (const submitted of payload.wasteItems) {
+    const snapshot = itemMap.get(submitted.categoryId);
+    if (!snapshot) {
+      throw new AppError(
+        400,
+        `Unknown waste category ID: ${submitted.categoryId}`,
+      );
+    }
+
+    if (snapshot.processingStatus === 'PROCESSED') {
+      throw new AppError(
+        409,
+        `Category ${snapshot.categoryName} has already been processed`,
+      );
+    }
+
+    if (snapshot.actualWeight === null || snapshot.actualWeight === undefined) {
+      throw new AppError(
+        400,
+        `Actual collected weight is missing for category ${snapshot.categoryName}`,
+      );
+    }
+
+    const recyclable = Number(submitted.recyclableWeight.toFixed(2));
+    const nonRecyclable = Number(submitted.nonRecyclableWeight.toFixed(2));
+    const sum = Number((recyclable + nonRecyclable).toFixed(2));
+    const savedActual = Number(snapshot.actualWeight.toFixed(2));
+
+    if (Math.abs(sum - savedActual) > 0.01) {
+      throw new AppError(
+        400,
+        `For ${snapshot.categoryName}, recyclableWeight (${recyclable}) + nonRecyclableWeight (${nonRecyclable}) must equal actual collected weight (${savedActual} kg)`,
+      );
+    }
+  }
+
+  const submittedMap = new Map(
+    payload.wasteItems.map((i) => [i.categoryId, i]),
+  );
+  const now = new Date();
+
+  const updatedWasteItems = existing.wasteItems.map((snapshot) => {
+    const sub = submittedMap.get(String(snapshot.categoryId));
+    if (!sub) {
+      return snapshot;
+    }
+
+    return {
+      categoryId: snapshot.categoryId,
+      categoryName: snapshot.categoryName,
+      categoryImage: snapshot.categoryImage,
+      estimatedWeight: snapshot.estimatedWeight,
+      pricePerKg: snapshot.pricePerKg,
+      estimatedFee: snapshot.estimatedFee,
+      actualWeight: snapshot.actualWeight,
+      finalFee: snapshot.finalFee,
+      recyclableWeight: Number(sub.recyclableWeight.toFixed(2)),
+      nonRecyclableWeight: Number(sub.nonRecyclableWeight.toFixed(2)),
+      processingStatus: 'PROCESSED' as const,
+      processingNotes: sub.processingNotes ?? null,
+      recyclingCenter: sub.recyclingCenter ?? null,
+      processedAt: now,
+      processedBy: operatorObjectId,
+    };
+  });
+
+  const allProcessed = updatedWasteItems.every(
+    (item) => item.processingStatus === 'PROCESSED',
+  );
+  const nextRequestStatus = allProcessed ? 'COMPLETED' : 'PAID';
+
+  const pendingPreconditions = payload.wasteItems.map((i) => ({
+    wasteItems: {
+      $elemMatch: {
+        categoryId: new mongoose.Types.ObjectId(i.categoryId),
+        processingStatus: 'PENDING',
+      },
+    },
+  }));
+
+  const updated = await CollectionRequest.findOneAndUpdate(
+    {
+      _id: requestObjectId,
+      assignedOperatorId: operatorObjectId,
+      requestStatus: 'PAID',
+      paymentStatus: 'PAID',
+      $and: pendingPreconditions,
+    },
+    {
+      $set: {
+        wasteItems: updatedWasteItems,
+        requestStatus: nextRequestStatus,
+      },
+    },
+    { new: true },
+  );
+
+  if (!updated) {
+    throw new AppError(
+      409,
+      'One or more categories have already been processed or request status changed',
+    );
+  }
+
+  if (allProcessed) {
+    await recordStatusHistory({
+      requestId: updated._id as mongoose.Types.ObjectId,
+      status: 'COMPLETED',
+      changedBy: operatorObjectId,
+      changedByRole: 'OPERATOR',
+      note: 'All waste categories processed and recycled. Request completed.',
+    });
+
+    await Promise.all([
+      createNotificationSafe({
+        userId: updated.customerId,
+        title: 'Recycling Completed',
+        message: `All waste categories for your request ${updated.requestNumber} have been processed and completed.`,
+        type: 'STATUS_UPDATE',
+        relatedRequestId: updated._id as mongoose.Types.ObjectId,
+      }),
+      createNotificationSafe({
+        userId: operatorObjectId,
+        title: 'Request Completed',
+        message: `You have completed recycling processing for request ${updated.requestNumber}.`,
+        type: 'STATUS_UPDATE',
+        relatedRequestId: updated._id as mongoose.Types.ObjectId,
+      }),
+    ]);
+  }
+
+  return getOperatorRequestById(operatorId, String(updated._id));
 };

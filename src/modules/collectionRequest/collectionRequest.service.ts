@@ -41,6 +41,8 @@ export interface CollectionRequestDTO {
     nonRecyclableWeight: number | null;
     processingStatus: string;
     processingNotes: string | null;
+    recyclingCenter: string | null;
+    processedAt: Date | null;
   }>;
   pickupAddress: {
     addressDetails: string;
@@ -93,6 +95,8 @@ function toDTO(doc: ICollectionRequest): CollectionRequestDTO {
       nonRecyclableWeight: item.nonRecyclableWeight,
       processingStatus: item.processingStatus,
       processingNotes: item.processingNotes,
+      recyclingCenter: item.recyclingCenter ?? null,
+      processedAt: item.processedAt ?? null,
     })),
     pickupAddress: {
       addressDetails: doc.pickupAddress.addressDetails,
@@ -230,6 +234,9 @@ export const createCollectionRequest = async (
       nonRecyclableWeight: null,
       processingStatus: 'PENDING',
       processingNotes: null,
+      recyclingCenter: null,
+      processedAt: null,
+      processedBy: null,
     };
   });
 

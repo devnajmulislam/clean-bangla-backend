@@ -85,8 +85,45 @@ export const recordCollectionSchema = z
   })
   .strict();
 
+const processItemSchema = z
+  .object({
+    categoryId: objectIdString,
+    recyclableWeight: z
+      .number({ error: 'Recyclable weight must be a number' })
+      .min(0, 'Recyclable weight cannot be negative')
+      .max(10000, 'Recyclable weight is too large'),
+    nonRecyclableWeight: z
+      .number({ error: 'Non-recyclable weight must be a number' })
+      .min(0, 'Non-recyclable weight cannot be negative')
+      .max(10000, 'Non-recyclable weight is too large'),
+    recyclingCenter: z
+      .string()
+      .trim()
+      .max(150, 'Recycling center name must not exceed 150 characters')
+      .optional(),
+    processingNotes: z
+      .string()
+      .trim()
+      .max(500, 'Processing notes must not exceed 500 characters')
+      .optional(),
+  })
+  .strict();
+
+export const processRecyclingSchema = z
+  .object({
+    wasteItems: z
+      .array(processItemSchema)
+      .min(1, 'At least one waste category must be provided for processing')
+      .refine((items) => {
+        const ids = items.map((i) => i.categoryId);
+        return new Set(ids).size === ids.length;
+      }, 'Duplicate waste categories are not allowed'),
+  })
+  .strict();
+
 export type ListOperatorRequestsQuery = z.infer<
   typeof listOperatorRequestsQuerySchema
 >;
 export type SchedulePickupInput = z.infer<typeof schedulePickupSchema>;
 export type RecordCollectionInput = z.infer<typeof recordCollectionSchema>;
+export type ProcessRecyclingInput = z.infer<typeof processRecyclingSchema>;

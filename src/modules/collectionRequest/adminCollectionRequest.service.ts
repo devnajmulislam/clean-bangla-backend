@@ -39,6 +39,8 @@ export interface AdminCollectionRequestDTO {
     nonRecyclableWeight: number | null;
     processingStatus: string;
     processingNotes: string | null;
+    recyclingCenter: string | null;
+    processedAt: Date | null;
   }>;
   pickupAddress: {
     addressDetails: string;
@@ -175,6 +177,8 @@ function toAdminDTO(
       nonRecyclableWeight: item.nonRecyclableWeight,
       processingStatus: item.processingStatus,
       processingNotes: item.processingNotes,
+      recyclingCenter: item.recyclingCenter ?? null,
+      processedAt: item.processedAt ?? null,
     })),
     pickupAddress: {
       addressDetails: doc.pickupAddress.addressDetails,
