@@ -1,0 +1,125 @@
+import type { Request, Response } from 'express';
+import AppError from '../../errors/AppError.js';
+import catchAsync from '../../utils/catchAsync.js';
+import sendResponse from '../../utils/sendResponse.js';
+import * as operatorService from './operator.service.js';
+import {
+  createOperatorSchema,
+  updateOperatorSchema,
+  updateOperatorStatusSchema,
+} from './operator.validation.js';
+
+function getParamId(req: Request): string {
+  const raw = req.params.id;
+  if (typeof raw !== 'string' || !raw) {
+    throw new AppError(400, 'Operator ID is required');
+  }
+  return raw;
+}
+
+export const createOperator = catchAsync(
+  async (req: Request, res: Response) => {
+    const parsed = createOperatorSchema.safeParse(req.body);
+    if (!parsed.success) {
+      throw new AppError(
+        400,
+        parsed.error.issues[0]?.message ?? 'Invalid operator data',
+      );
+    }
+
+    const result = await operatorService.createOperator(parsed.data);
+
+    sendResponse(res, {
+      statusCode: 201,
+      success: true,
+      message: 'Operator created successfully',
+      data: result,
+    });
+  },
+);
+
+export const listOperators = catchAsync(
+  async (_req: Request, res: Response) => {
+    const operators = await operatorService.listOperators();
+
+    sendResponse(res, {
+      statusCode: 200,
+      success: true,
+      message: 'Operators retrieved successfully',
+      data: operators,
+    });
+  },
+);
+
+export const getOperatorById = catchAsync(
+  async (req: Request, res: Response) => {
+    const operator = await operatorService.getOperatorById(getParamId(req));
+
+    sendResponse(res, {
+      statusCode: 200,
+      success: true,
+      message: 'Operator retrieved successfully',
+      data: operator,
+    });
+  },
+);
+
+export const updateOperator = catchAsync(
+  async (req: Request, res: Response) => {
+    const parsed = updateOperatorSchema.safeParse(req.body);
+    if (!parsed.success) {
+      throw new AppError(
+        400,
+        parsed.error.issues[0]?.message ?? 'Invalid operator update data',
+      );
+    }
+
+    const updated = await operatorService.updateOperator(
+      getParamId(req),
+      parsed.data,
+    );
+
+    sendResponse(res, {
+      statusCode: 200,
+      success: true,
+      message: 'Operator updated successfully',
+      data: updated,
+    });
+  },
+);
+
+export const updateOperatorStatus = catchAsync(
+  async (req: Request, res: Response) => {
+    const parsed = updateOperatorStatusSchema.safeParse(req.body);
+    if (!parsed.success) {
+      throw new AppError(
+        400,
+        parsed.error.issues[0]?.message ?? 'Invalid status payload',
+      );
+    }
+
+    const updated = await operatorService.updateOperatorStatus(
+      getParamId(req),
+      parsed.data.isActive,
+    );
+
+    sendResponse(res, {
+      statusCode: 200,
+      success: true,
+      message: `Operator ${updated.isActive ? 'activated' : 'deactivated'} successfully`,
+      data: updated,
+    });
+  },
+);
+
+export const deleteOperator = catchAsync(
+  async (req: Request, res: Response) => {
+    await operatorService.deleteOperator(getParamId(req));
+
+    sendResponse(res, {
+      statusCode: 200,
+      success: true,
+      message: 'Operator deleted successfully',
+    });
+  },
+);
