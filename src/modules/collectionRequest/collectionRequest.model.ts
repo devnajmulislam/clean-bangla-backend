@@ -18,6 +18,7 @@ export interface IWasteItemSnapshot {
   pricePerKg: number;
   estimatedFee: number;
   actualWeight: number | null;
+  finalFee: number | null;
   recyclableWeight: number | null;
   nonRecyclableWeight: number | null;
   processingStatus: ProcessingStatus;
@@ -71,6 +72,7 @@ const wasteItemSnapshotSchema = new Schema<IWasteItemSnapshot>(
     pricePerKg: { type: Number, required: true, min: 0.01 },
     estimatedFee: { type: Number, required: true, min: 0 },
     actualWeight: { type: Number, default: null },
+    finalFee: { type: Number, default: null },
     recyclableWeight: { type: Number, default: null },
     nonRecyclableWeight: { type: Number, default: null },
     processingStatus: {

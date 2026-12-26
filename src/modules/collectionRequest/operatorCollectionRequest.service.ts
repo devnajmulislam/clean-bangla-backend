@@ -1,8 +1,11 @@
-import mongoose from 'mongoose';
+import mongoose, { type ClientSession } from 'mongoose';
 import AppError from '../../errors/AppError.js';
 import { deleteCloudinaryImage } from '../../utils/cloudinary.js';
 import { createNotificationSafe } from '../notification/notification.service.js';
-import { RequestStatusHistory } from '../requestStatusHistory/requestStatusHistory.model.js';
+import {
+  recordStatusHistory,
+  RequestStatusHistory,
+} from '../requestStatusHistory/requestStatusHistory.model.js';
 import {
   getHistoryByRequestId,
   type RequestStatusHistoryDTO,
@@ -41,6 +44,7 @@ export interface OperatorCollectionRequestDTO {
     pricePerKg: number;
     estimatedFee: number;
     actualWeight: number | null;
+    finalFee: number | null;
     recyclableWeight: number | null;
     nonRecyclableWeight: number | null;
     processingStatus: string;
@@ -135,6 +139,7 @@ function toOperatorDTO(
       pricePerKg: item.pricePerKg,
       estimatedFee: item.estimatedFee,
       actualWeight: item.actualWeight,
+      finalFee: item.finalFee ?? null,
       recyclableWeight: item.recyclableWeight,
       nonRecyclableWeight: item.nonRecyclableWeight,
       processingStatus: item.processingStatus,
@@ -417,6 +422,7 @@ export const recordCollection = async (
       pricePerKg: snapshot.pricePerKg,
       estimatedFee: snapshot.estimatedFee,
       actualWeight,
+      finalFee: finalItemFee,
       recyclableWeight: snapshot.recyclableWeight,
       nonRecyclableWeight: snapshot.nonRecyclableWeight,
       processingStatus: snapshot.processingStatus,
@@ -425,49 +431,148 @@ export const recordCollection = async (
   });
 
   const now = new Date();
-  const updated = await CollectionRequest.findOneAndUpdate(
-    {
-      _id: requestObjectId,
-      assignedOperatorId: operatorObjectId,
-      requestStatus: 'SCHEDULED',
-    },
-    {
-      $set: {
-        wasteItems: updatedWasteItems,
-        actualTotalWeight,
-        finalTotalFee,
-        collectionProofImage: payload.collectionProofImage ?? null,
-        collectionNotes: payload.collectionNotes ?? null,
-        collectionDate: now,
-        requestStatus: 'AWAITING_PAYMENT',
+  const runCollectionTransitions = async (session?: ClientSession) => {
+    // Step 1: Atomic transition SCHEDULED -> COLLECTED
+    const collectedDoc = await CollectionRequest.findOneAndUpdate(
+      {
+        _id: requestObjectId,
+        assignedOperatorId: operatorObjectId,
+        requestStatus: 'SCHEDULED',
       },
-    },
-    { new: true },
-  );
-
-  if (!updated) {
-    await cleanupProofOnFailure();
-    throw new AppError(
-      409,
-      'Collection has already been recorded or request status changed',
+      {
+        $set: {
+          wasteItems: updatedWasteItems,
+          actualTotalWeight,
+          finalTotalFee,
+          collectionProofImage: payload.collectionProofImage ?? null,
+          collectionNotes: payload.collectionNotes ?? null,
+          collectionDate: now,
+          requestStatus: 'COLLECTED',
+        },
+      },
+      { new: true, session },
     );
+
+    if (!collectedDoc) {
+      throw new AppError(
+        409,
+        'Collection has already been recorded or request status changed',
+      );
+    }
+
+    await recordStatusHistory(
+      {
+        requestId: collectedDoc._id as mongoose.Types.ObjectId,
+        status: 'COLLECTED',
+        changedBy: operatorObjectId,
+        changedByRole: 'OPERATOR',
+        note: `Waste collected and weighed (${actualTotalWeight} kg).`,
+      },
+      session,
+    );
+
+    // Step 2: Transition COLLECTED -> AWAITING_PAYMENT
+    const awaitingPaymentDoc = await CollectionRequest.findOneAndUpdate(
+      {
+        _id: requestObjectId,
+        assignedOperatorId: operatorObjectId,
+        requestStatus: 'COLLECTED',
+      },
+      {
+        $set: {
+          requestStatus: 'AWAITING_PAYMENT',
+        },
+      },
+      { new: true, session },
+    );
+
+    if (!awaitingPaymentDoc) {
+      throw new AppError(
+        500,
+        'Failed to transition collected request to AWAITING_PAYMENT',
+      );
+    }
+
+    await recordStatusHistory(
+      {
+        requestId: awaitingPaymentDoc._id as mongoose.Types.ObjectId,
+        status: 'AWAITING_PAYMENT',
+        changedBy: operatorObjectId,
+        changedByRole: 'OPERATOR',
+        note: `Final fee calculated (৳${finalTotalFee.toFixed(2)}). Awaiting customer payment.`,
+      },
+      session,
+    );
+
+    return awaitingPaymentDoc;
+  };
+
+  let finalDoc: ICollectionRequest | undefined;
+  const session = await mongoose.startSession();
+  try {
+    try {
+      await session.withTransaction(async () => {
+        finalDoc = await runCollectionTransitions(session);
+      });
+    } catch (txError) {
+      const isTxUnsupported =
+        txError instanceof Error &&
+        (txError.message.includes('Transaction numbers are only allowed') ||
+          txError.message.includes('replica set'));
+
+      if (!isTxUnsupported) {
+        await cleanupProofOnFailure();
+        throw txError;
+      }
+
+      // Safe fallback for standalone MongoDB without replica set
+      const stepStart = new Date();
+      try {
+        finalDoc = await runCollectionTransitions();
+      } catch (standaloneErr) {
+        await CollectionRequest.updateOne(
+          {
+            _id: requestObjectId,
+            assignedOperatorId: operatorObjectId,
+            requestStatus: { $in: ['COLLECTED', 'AWAITING_PAYMENT'] },
+          },
+          {
+            $set: {
+              wasteItems: existing.wasteItems,
+              actualTotalWeight: existing.actualTotalWeight,
+              finalTotalFee: existing.finalTotalFee,
+              collectionProofImage: existing.collectionProofImage,
+              collectionNotes: existing.collectionNotes,
+              collectionDate: existing.collectionDate,
+              requestStatus: 'SCHEDULED',
+            },
+          },
+        );
+        await RequestStatusHistory.deleteMany({
+          requestId: requestObjectId,
+          status: { $in: ['COLLECTED', 'AWAITING_PAYMENT'] },
+          createdAt: { $gte: stepStart },
+        });
+        await cleanupProofOnFailure();
+        throw standaloneErr;
+      }
+    }
+  } finally {
+    await session.endSession();
   }
 
-  await RequestStatusHistory.create({
-    requestId: updated._id,
-    status: 'AWAITING_PAYMENT',
-    changedBy: operatorObjectId,
-    changedByRole: 'OPERATOR',
-    note: `Waste collected (${actualTotalWeight} kg). Final fee: ৳${finalTotalFee.toFixed(2)}. Awaiting customer payment.`,
-  });
+  if (!finalDoc) {
+    await cleanupProofOnFailure();
+    throw new AppError(500, 'Failed to record collection');
+  }
 
   await createNotificationSafe({
-    userId: updated.customerId,
+    userId: finalDoc.customerId,
     title: 'Waste Collected — Payment Pending',
-    message: `Your waste for request ${updated.requestNumber} has been collected (${actualTotalWeight} kg). Final fee is ৳${finalTotalFee.toFixed(2)}. Please complete payment.`,
+    message: `Your waste for request ${finalDoc.requestNumber} has been collected (${actualTotalWeight} kg). Final fee is ৳${finalTotalFee.toFixed(2)}. Please complete payment.`,
     type: 'PAYMENT',
-    relatedRequestId: updated._id as mongoose.Types.ObjectId,
+    relatedRequestId: finalDoc._id as mongoose.Types.ObjectId,
   });
 
-  return getOperatorRequestById(operatorId, String(updated._id));
+  return getOperatorRequestById(operatorId, String(finalDoc._id));
 };

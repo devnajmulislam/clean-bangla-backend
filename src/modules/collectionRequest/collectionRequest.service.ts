@@ -36,6 +36,7 @@ export interface CollectionRequestDTO {
     pricePerKg: number;
     estimatedFee: number;
     actualWeight: number | null;
+    finalFee: number | null;
     recyclableWeight: number | null;
     nonRecyclableWeight: number | null;
     processingStatus: string;
@@ -87,6 +88,7 @@ function toDTO(doc: ICollectionRequest): CollectionRequestDTO {
       pricePerKg: item.pricePerKg,
       estimatedFee: item.estimatedFee,
       actualWeight: item.actualWeight,
+      finalFee: item.finalFee ?? null,
       recyclableWeight: item.recyclableWeight,
       nonRecyclableWeight: item.nonRecyclableWeight,
       processingStatus: item.processingStatus,
@@ -223,6 +225,7 @@ export const createCollectionRequest = async (
       pricePerKg: category.pricePerKg,
       estimatedFee: fee,
       actualWeight: null,
+      finalFee: null,
       recyclableWeight: null,
       nonRecyclableWeight: null,
       processingStatus: 'PENDING',

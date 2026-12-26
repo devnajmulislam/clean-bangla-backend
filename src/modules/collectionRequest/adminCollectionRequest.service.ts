@@ -34,6 +34,7 @@ export interface AdminCollectionRequestDTO {
     pricePerKg: number;
     estimatedFee: number;
     actualWeight: number | null;
+    finalFee: number | null;
     recyclableWeight: number | null;
     nonRecyclableWeight: number | null;
     processingStatus: string;
@@ -169,6 +170,7 @@ function toAdminDTO(
       pricePerKg: item.pricePerKg,
       estimatedFee: item.estimatedFee,
       actualWeight: item.actualWeight,
+      finalFee: item.finalFee ?? null,
       recyclableWeight: item.recyclableWeight,
       nonRecyclableWeight: item.nonRecyclableWeight,
       processingStatus: item.processingStatus,
