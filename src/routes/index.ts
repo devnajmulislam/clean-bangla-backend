@@ -3,6 +3,7 @@ import { env } from '../config/env.js';
 import adminCollectionRequestRouter from '../modules/collectionRequest/adminCollectionRequest.route.js';
 import collectionRequestRouter from '../modules/collectionRequest/collectionRequest.route.js';
 import operatorCollectionRequestRouter from '../modules/collectionRequest/operatorCollectionRequest.route.js';
+import aiRouter from '../modules/ai/ai.route.js';
 import notificationRouter from '../modules/notification/notification.route.js';
 import operatorRouter from '../modules/operator/operator.route.js';
 import paymentRouter from '../modules/payment/payment.route.js';
@@ -29,6 +30,7 @@ router.use('/admin/collection-requests', adminCollectionRequestRouter);
 router.use('/operator', operatorCollectionRequestRouter);
 router.use('/payments', paymentRouter);
 router.use('/notifications', notificationRouter);
+router.use('/ai', aiRouter);
 
 if (env.NODE_ENV !== 'production') {
   router.use('/auth-test', authTestRouter);

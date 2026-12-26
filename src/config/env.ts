@@ -77,4 +77,9 @@ export const env = {
   SSLCOMMERZ_IS_LIVE: process.env.SSLCOMMERZ_IS_LIVE === 'true',
   SSLCOMMERZ_API_BASE_URL:
     process.env.SSLCOMMERZ_API_BASE_URL ?? 'https://sandbox.sslcommerz.com',
+  GEMINI_API_KEY: process.env.GEMINI_API_KEY ?? '',
+  GEMINI_MODEL: process.env.GEMINI_MODEL ?? 'gemini-2.5-flash',
+  GEMINI_API_BASE_URL:
+    process.env.GEMINI_API_BASE_URL ??
+    'https://generativelanguage.googleapis.com/v1beta',
 };
