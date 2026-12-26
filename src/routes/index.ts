@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import { env } from '../config/env.js';
+import adminCollectionRequestRouter from '../modules/collectionRequest/adminCollectionRequest.route.js';
 import collectionRequestRouter from '../modules/collectionRequest/collectionRequest.route.js';
+import notificationRouter from '../modules/notification/notification.route.js';
 import operatorRouter from '../modules/operator/operator.route.js';
 import serviceAreaRouter from '../modules/serviceArea/serviceArea.route.js';
 import userRouter from '../modules/user/user.route.js';
@@ -21,6 +23,8 @@ router.use('/operators', operatorRouter);
 router.use('/waste-categories', wasteCategoryRouter);
 router.use('/service-areas', serviceAreaRouter);
 router.use('/collection-requests', collectionRequestRouter);
+router.use('/admin/collection-requests', adminCollectionRequestRouter);
+router.use('/notifications', notificationRouter);
 
 if (env.NODE_ENV !== 'production') {
   router.use('/auth-test', authTestRouter);
