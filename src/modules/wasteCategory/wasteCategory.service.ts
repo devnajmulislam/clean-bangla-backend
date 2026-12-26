@@ -244,6 +244,8 @@ export const deleteCategory = async (id: string): Promise<void> => {
 
     const refFilter = {
       $or: [
+        { 'wasteItems.categoryId': objectId },
+        { 'wasteItems.categoryId': String(objectId) },
         { categoryId: objectId },
         { categoryId: String(objectId) },
         { wasteCategoryId: objectId },

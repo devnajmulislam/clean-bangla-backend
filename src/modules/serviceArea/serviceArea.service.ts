@@ -236,6 +236,8 @@ export const deleteArea = async (id: string): Promise<void> => {
 
     const refFilter = {
       $or: [
+        { 'pickupAddress.serviceAreaId': objectId },
+        { 'pickupAddress.serviceAreaId': String(objectId) },
         { serviceAreaId: objectId },
         { serviceAreaId: String(objectId) },
         { areaId: objectId },
