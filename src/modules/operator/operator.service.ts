@@ -6,6 +6,7 @@ import {
 } from '../../utils/password.js';
 import type {
   CreateOperatorInput,
+  ListOperatorsQuery,
   UpdateOperatorInput,
 } from './operator.validation.js';
 
@@ -123,15 +124,42 @@ export const createOperator = async (
   };
 };
 
-export const listOperators = async (): Promise<SafeOperator[]> => {
+export const listOperators = async (query: Partial<ListOperatorsQuery> = {}) => {
   const db = getDb();
-  const docs = await db
-    .collection('users')
-    .find({ role: 'OPERATOR' }, { projection: SAFE_OPERATOR_PROJECTION })
-    .sort({ createdAt: -1 })
-    .toArray();
+  const page = query.page ?? 1;
+  const limit = query.limit ?? 20;
+  const sortDir = query.sortOrder === 'asc' ? 1 : -1;
 
-  return docs.map((doc) => formatOperator(doc));
+  const filter: Record<string, unknown> = { role: 'OPERATOR' };
+  if (typeof query.isActive === 'boolean') {
+    filter.isActive = query.isActive;
+  }
+  if (query.search) {
+    const escaped = query.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(escaped, 'i');
+    filter.$or = [{ name: regex }, { email: regex }, { phone: regex }];
+  }
+
+  const usersCol = db.collection('users');
+  const [docs, total] = await Promise.all([
+    usersCol
+      .find(filter, { projection: SAFE_OPERATOR_PROJECTION })
+      .sort({ createdAt: sortDir })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .toArray(),
+    usersCol.countDocuments(filter),
+  ]);
+
+  return {
+    data: docs.map((doc) => formatOperator(doc)),
+    meta: {
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    },
+  };
 };
 
 export const getOperatorById = async (id: string): Promise<SafeOperator> => {

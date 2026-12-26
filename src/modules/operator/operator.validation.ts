@@ -50,6 +50,18 @@ export const updateOperatorStatusSchema = z
   })
   .strict();
 
+export const listOperatorsQuerySchema = z.object({
+  search: z.string().trim().optional(),
+  isActive: z
+    .enum(['true', 'false'])
+    .transform((v) => v === 'true')
+    .optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+  sortOrder: z.enum(['asc', 'desc']).default('desc'),
+});
+
+export type ListOperatorsQuery = z.infer<typeof listOperatorsQuerySchema>;
 export type CreateOperatorInput = z.infer<typeof createOperatorSchema>;
 export type UpdateOperatorInput = z.infer<typeof updateOperatorSchema>;
 export type UpdateOperatorStatusInput = z.infer<typeof updateOperatorStatusSchema>;

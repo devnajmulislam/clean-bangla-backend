@@ -5,6 +5,7 @@ import sendResponse from '../../utils/sendResponse.js';
 import * as operatorService from './operator.service.js';
 import {
   createOperatorSchema,
+  listOperatorsQuerySchema,
   updateOperatorSchema,
   updateOperatorStatusSchema,
 } from './operator.validation.js';
@@ -39,14 +40,23 @@ export const createOperator = catchAsync(
 );
 
 export const listOperators = catchAsync(
-  async (_req: Request, res: Response) => {
-    const operators = await operatorService.listOperators();
+  async (req: Request, res: Response) => {
+    const parsed = listOperatorsQuerySchema.safeParse(req.query);
+    if (!parsed.success) {
+      throw new AppError(
+        400,
+        parsed.error.issues[0]?.message ?? 'Invalid query parameters',
+      );
+    }
+
+    const result = await operatorService.listOperators(parsed.data);
 
     sendResponse(res, {
       statusCode: 200,
       success: true,
       message: 'Operators retrieved successfully',
-      data: operators,
+      meta: result.meta,
+      data: result.data,
     });
   },
 );

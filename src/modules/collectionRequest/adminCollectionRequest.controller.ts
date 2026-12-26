@@ -3,7 +3,9 @@ import AppError from '../../errors/AppError.js';
 import catchAsync from '../../utils/catchAsync.js';
 import sendResponse from '../../utils/sendResponse.js';
 import * as adminCollectionRequestService from './adminCollectionRequest.service.js';
+import * as analyticsService from './analytics.service.js';
 import {
+  adminAnalyticsQuerySchema,
   approveRequestSchema,
   assignOperatorSchema,
   listAdminRequestsQuerySchema,
@@ -17,6 +19,27 @@ function getParamId(req: Request): string {
   }
   return raw;
 }
+
+export const getAdminAnalytics = catchAsync(
+  async (req: Request, res: Response) => {
+    const parsed = adminAnalyticsQuerySchema.safeParse(req.query);
+    if (!parsed.success) {
+      throw new AppError(
+        400,
+        parsed.error.issues[0]?.message ?? 'Invalid analytics query parameters',
+      );
+    }
+
+    const analytics = await analyticsService.getAdminAnalytics(parsed.data);
+
+    sendResponse(res, {
+      statusCode: 200,
+      success: true,
+      message: 'Admin dashboard analytics retrieved successfully',
+      data: analytics,
+    });
+  },
+);
 
 export const listAdminRequests = catchAsync(
   async (req: Request, res: Response) => {

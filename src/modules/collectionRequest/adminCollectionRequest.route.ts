@@ -6,6 +6,10 @@ const adminCollectionRequestRouter = Router();
 
 adminCollectionRequestRouter.use(authenticate, authorize('ADMIN'));
 
+adminCollectionRequestRouter.get(
+  '/analytics',
+  adminController.getAdminAnalytics,
+);
 adminCollectionRequestRouter.get('/', adminController.listAdminRequests);
 adminCollectionRequestRouter.get('/:id', adminController.getAdminRequestById);
 adminCollectionRequestRouter.patch(

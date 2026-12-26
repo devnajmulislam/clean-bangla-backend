@@ -17,6 +17,10 @@ collectionRequestRouter.post(
   collectionRequestController.createCollectionRequest,
 );
 collectionRequestRouter.get(
+  '/my-analytics',
+  collectionRequestController.getMyAnalytics,
+);
+collectionRequestRouter.get(
   '/my-requests',
   collectionRequestController.listMyRequests,
 );

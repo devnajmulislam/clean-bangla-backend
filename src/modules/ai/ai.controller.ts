@@ -16,6 +16,15 @@ export const aiRateLimit = (
 ): void => {
   const key = req.ip || 'unknown';
   const now = Date.now();
+
+  if (rateBuckets.size > 1000) {
+    for (const [bucketKey, entry] of rateBuckets.entries()) {
+      if (now > entry.resetAt) {
+        rateBuckets.delete(bucketKey);
+      }
+    }
+  }
+
   const bucket = rateBuckets.get(key);
 
   if (!bucket || now > bucket.resetAt) {

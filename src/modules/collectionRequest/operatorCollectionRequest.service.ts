@@ -28,7 +28,13 @@ export interface OperatorDashboardStats {
   scheduled: number;
   collected: number;
   awaitingPayment: number;
+  paidAwaitingProcessing: number;
+  pendingRequests: number;
   completed: number;
+  totalCollectedWeight: number;
+  totalRecyclableWeight: number;
+  totalNonRecyclableWeight: number;
+  requestsByStatus: Array<{ status: string; count: number }>;
 }
 
 export interface OperatorCollectionRequestDTO {
@@ -181,24 +187,95 @@ export const getOperatorDashboardStats = async (
 ): Promise<OperatorDashboardStats> => {
   const operatorObjectId = parseObjectId(operatorId, 'operator ID');
 
-  const grouped = await CollectionRequest.aggregate<{
-    _id: string;
-    count: number;
-  }>([
-    { $match: { assignedOperatorId: operatorObjectId } },
-    { $group: { _id: '$requestStatus', count: { $sum: 1 } } },
+  const [grouped, weightAgg, paidAwaitingProcessing] = await Promise.all([
+    CollectionRequest.aggregate<{
+      _id: string;
+      count: number;
+    }>([
+      { $match: { assignedOperatorId: operatorObjectId } },
+      { $group: { _id: '$requestStatus', count: { $sum: 1 } } },
+    ]),
+    CollectionRequest.aggregate<{
+      _id: null;
+      totalCollectedWeight: number;
+      totalRecyclableWeight: number;
+      totalNonRecyclableWeight: number;
+    }>([
+      { $match: { assignedOperatorId: operatorObjectId } },
+      {
+        $project: {
+          actualTotalWeight: { $ifNull: ['$actualTotalWeight', 0] },
+          recyclableSum: {
+            $sum: {
+              $map: {
+                input: '$wasteItems',
+                as: 'item',
+                in: { $ifNull: ['$$item.recyclableWeight', 0] },
+              },
+            },
+          },
+          nonRecyclableSum: {
+            $sum: {
+              $map: {
+                input: '$wasteItems',
+                as: 'item',
+                in: { $ifNull: ['$$item.nonRecyclableWeight', 0] },
+              },
+            },
+          },
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          totalCollectedWeight: { $sum: '$actualTotalWeight' },
+          totalRecyclableWeight: { $sum: '$recyclableSum' },
+          totalNonRecyclableWeight: { $sum: '$nonRecyclableSum' },
+        },
+      },
+    ]),
+    CollectionRequest.countDocuments({
+      assignedOperatorId: operatorObjectId,
+      requestStatus: 'PAID',
+      paymentStatus: 'PAID',
+    }),
   ]);
 
   const counts = new Map(grouped.map((g) => [g._id, g.count]));
   const totalAssigned = grouped.reduce((sum, g) => sum + g.count, 0);
+  const approved = counts.get('APPROVED') ?? 0;
+  const scheduled = counts.get('SCHEDULED') ?? 0;
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const weightRow = weightAgg[0] ?? {
+    totalCollectedWeight: 0,
+    totalRecyclableWeight: 0,
+    totalNonRecyclableWeight: 0,
+  };
 
   return {
     totalAssigned,
-    approved: counts.get('APPROVED') ?? 0,
-    scheduled: counts.get('SCHEDULED') ?? 0,
+    approved,
+    scheduled,
     collected: counts.get('COLLECTED') ?? 0,
     awaitingPayment: counts.get('AWAITING_PAYMENT') ?? 0,
+    paidAwaitingProcessing,
+    pendingRequests: approved + scheduled,
     completed: counts.get('COMPLETED') ?? 0,
+    totalCollectedWeight: round2(weightRow.totalCollectedWeight),
+    totalRecyclableWeight: round2(weightRow.totalRecyclableWeight),
+    totalNonRecyclableWeight: round2(weightRow.totalNonRecyclableWeight),
+    requestsByStatus: [
+      'APPROVED',
+      'SCHEDULED',
+      'COLLECTED',
+      'AWAITING_PAYMENT',
+      'PAID',
+      'COMPLETED',
+      'CANCELLED',
+    ].map((status) => ({
+      status,
+      count: counts.get(status) ?? 0,
+    })),
   };
 };
 

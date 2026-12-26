@@ -61,3 +61,16 @@ export const assignOperatorSchema = z
 export type ListAdminRequestsQuery = z.infer<
   typeof listAdminRequestsQuerySchema
 >;
+
+export const adminAnalyticsQuerySchema = z.object({
+  startDate: z
+    .string()
+    .trim()
+    .refine((v) => !Number.isNaN(Date.parse(v)), 'Invalid startDate')
+    .optional(),
+  endDate: z
+    .string()
+    .trim()
+    .refine((v) => !Number.isNaN(Date.parse(v)), 'Invalid endDate')
+    .optional(),
+});

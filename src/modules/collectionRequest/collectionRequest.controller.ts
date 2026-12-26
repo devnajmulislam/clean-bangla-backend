@@ -3,6 +3,7 @@ import AppError from '../../errors/AppError.js';
 import catchAsync from '../../utils/catchAsync.js';
 import { uploadImageBuffer } from '../../utils/cloudinary.js';
 import sendResponse from '../../utils/sendResponse.js';
+import * as analyticsService from './analytics.service.js';
 import * as collectionRequestService from './collectionRequest.service.js';
 import {
   cancelRequestSchema,
@@ -34,6 +35,23 @@ export const uploadWasteImage = catchAsync(
       success: true,
       message: 'Waste image uploaded successfully',
       data: uploaded,
+    });
+  },
+);
+
+export const getMyAnalytics = catchAsync(
+  async (req: Request, res: Response) => {
+    if (!req.user) {
+      throw new AppError(401, 'Authentication required');
+    }
+
+    const analytics = await analyticsService.getCustomerAnalytics(req.user.id);
+
+    sendResponse(res, {
+      statusCode: 200,
+      success: true,
+      message: 'Customer dashboard analytics retrieved successfully',
+      data: analytics,
     });
   },
 );
