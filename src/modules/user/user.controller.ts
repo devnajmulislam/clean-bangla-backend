@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import AppError from '../../errors/AppError.js';
 import catchAsync from '../../utils/catchAsync.js';
+import { uploadImageBuffer } from '../../utils/cloudinary.js';
 import sendResponse from '../../utils/sendResponse.js';
 import * as userService from './user.service.js';
 import { updateMyProfileSchema } from './user.validation.js';
@@ -40,6 +41,33 @@ export const updateMyProfile = catchAsync(
       statusCode: 200,
       success: true,
       message: 'Profile updated successfully',
+      data: updated,
+    });
+  },
+);
+
+export const uploadMyAvatar = catchAsync(
+  async (req: Request, res: Response) => {
+    if (!req.user) {
+      throw new AppError(401, 'Authentication required');
+    }
+    if (!req.file) {
+      throw new AppError(400, 'Image file is required');
+    }
+
+    const uploaded = await uploadImageBuffer(
+      req.file.buffer,
+      'clean-bangla/avatars',
+    );
+    const updated = await userService.updateMyAvatar(
+      req.user.id,
+      uploaded.url,
+    );
+
+    sendResponse(res, {
+      statusCode: 200,
+      success: true,
+      message: 'Profile image updated successfully',
       data: updated,
     });
   },

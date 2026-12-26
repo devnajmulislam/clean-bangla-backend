@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import AppError from '../../errors/AppError.js';
+import { CollectionRequest } from '../collectionRequest/collectionRequest.model.js';
 import {
   generateTemporaryPassword,
   hashPassword,
@@ -178,6 +179,90 @@ export const getOperatorById = async (id: string): Promise<SafeOperator> => {
   }
 
   return formatOperator(doc);
+};
+
+export interface OperatorDetailsResult {
+  operator: SafeOperator;
+  stats: {
+    totalAssigned: number;
+    completed: number;
+    pending: number;
+    collectedWeight: number;
+  };
+  assignedRequests: Array<{
+    id: string;
+    requestNumber: string;
+    requestStatus: string;
+    paymentStatus: string;
+    preferredPickupDate: Date;
+    estimatedTotalWeight: number;
+    actualTotalWeight: number | null;
+    estimatedTotalFee: number;
+    finalTotalFee: number | null;
+    serviceAreaName: string;
+    createdAt: Date;
+  }>;
+}
+
+export const getOperatorDetails = async (
+  id: string,
+): Promise<OperatorDetailsResult> => {
+  const operator = await getOperatorById(id);
+  const operatorObjectId = parseObjectId(id);
+
+  const [statusAgg, weightAgg, assignedDocs] = await Promise.all([
+    CollectionRequest.aggregate<{ _id: string; count: number }>([
+      { $match: { assignedOperatorId: operatorObjectId } },
+      { $group: { _id: '$requestStatus', count: { $sum: 1 } } },
+    ]),
+    CollectionRequest.aggregate<{ _id: null; collectedWeight: number }>([
+      { $match: { assignedOperatorId: operatorObjectId } },
+      {
+        $group: {
+          _id: null,
+          collectedWeight: { $sum: { $ifNull: ['$actualTotalWeight', 0] } },
+        },
+      },
+    ]),
+    CollectionRequest.find({ assignedOperatorId: operatorObjectId })
+      .sort({ createdAt: -1 })
+      .limit(20)
+      .lean(),
+  ]);
+
+  const counts = new Map(statusAgg.map((s) => [s._id, s.count]));
+  const totalAssigned = statusAgg.reduce((sum, s) => sum + s.count, 0);
+  const completed = counts.get('COMPLETED') ?? 0;
+  const pending =
+    (counts.get('APPROVED') ?? 0) +
+    (counts.get('SCHEDULED') ?? 0) +
+    (counts.get('COLLECTED') ?? 0) +
+    (counts.get('AWAITING_PAYMENT') ?? 0) +
+    (counts.get('PAID') ?? 0);
+
+  return {
+    operator,
+    stats: {
+      totalAssigned,
+      completed,
+      pending,
+      collectedWeight:
+        Math.round((weightAgg[0]?.collectedWeight ?? 0) * 100) / 100,
+    },
+    assignedRequests: assignedDocs.map((req) => ({
+      id: String(req._id),
+      requestNumber: req.requestNumber,
+      requestStatus: req.requestStatus,
+      paymentStatus: req.paymentStatus,
+      preferredPickupDate: req.preferredPickupDate,
+      estimatedTotalWeight: req.estimatedTotalWeight,
+      actualTotalWeight: req.actualTotalWeight ?? null,
+      estimatedTotalFee: req.estimatedTotalFee,
+      finalTotalFee: req.finalTotalFee ?? null,
+      serviceAreaName: req.pickupAddress?.serviceAreaName ?? '',
+      createdAt: req.createdAt,
+    })),
+  };
 };
 
 export const updateOperator = async (

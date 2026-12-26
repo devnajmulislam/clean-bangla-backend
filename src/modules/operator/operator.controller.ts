@@ -74,6 +74,19 @@ export const getOperatorById = catchAsync(
   },
 );
 
+export const getOperatorDetails = catchAsync(
+  async (req: Request, res: Response) => {
+    const details = await operatorService.getOperatorDetails(getParamId(req));
+
+    sendResponse(res, {
+      statusCode: 200,
+      success: true,
+      message: 'Operator details retrieved successfully',
+      data: details,
+    });
+  },
+);
+
 export const updateOperator = catchAsync(
   async (req: Request, res: Response) => {
     const parsed = updateOperatorSchema.safeParse(req.body);

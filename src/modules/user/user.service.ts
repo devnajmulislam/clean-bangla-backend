@@ -113,3 +113,35 @@ export const updateMyProfile = async (
 
   return formatSafeProfile(updatedDoc);
 };
+
+export const updateMyAvatar = async (
+  userId: string,
+  imageUrl: string,
+): Promise<SafeUserProfile> => {
+  const db = mongoose.connection.db;
+  if (!db) {
+    throw new AppError(500, 'Database connection is not ready');
+  }
+
+  const updatedDoc = await db
+    .collection('users')
+    .findOneAndUpdate(
+      buildUserIdFilter(userId),
+      {
+        $set: {
+          image: imageUrl,
+          updatedAt: new Date(),
+        },
+      },
+      {
+        returnDocument: 'after',
+        projection: SAFE_USER_PROJECTION,
+      },
+    );
+
+  if (!updatedDoc) {
+    throw new AppError(404, 'User profile not found');
+  }
+
+  return formatSafeProfile(updatedDoc);
+};
