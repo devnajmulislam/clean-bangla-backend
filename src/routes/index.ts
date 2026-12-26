@@ -1,0 +1,27 @@
+import { Router } from 'express';
+import { env } from '../config/env.js';
+import operatorRouter from '../modules/operator/operator.route.js';
+import serviceAreaRouter from '../modules/serviceArea/serviceArea.route.js';
+import userRouter from '../modules/user/user.route.js';
+import wasteCategoryRouter from '../modules/wasteCategory/wasteCategory.route.js';
+import authTestRouter from './authTest.route.js';
+
+const router = Router();
+
+router.get('/health', (_req, res) => {
+  res.status(200).json({
+    success: true,
+    message: 'API v1 is running',
+  });
+});
+
+router.use('/users', userRouter);
+router.use('/operators', operatorRouter);
+router.use('/waste-categories', wasteCategoryRouter);
+router.use('/service-areas', serviceAreaRouter);
+
+if (env.NODE_ENV !== 'production') {
+  router.use('/auth-test', authTestRouter);
+}
+
+export default router;
