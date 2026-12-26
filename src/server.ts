@@ -1,8 +1,6 @@
-import app from "./app.js";
-import connectDB from "./config/db.js";
-import { env } from "./config/env.js";
-
-const PORT = 8080;
+import app from './app.js';
+import connectDB from './config/db.js';
+import { env } from './config/env.js';
 
 const startServer = async (): Promise<void> => {
   try {
@@ -16,4 +14,4 @@ const startServer = async (): Promise<void> => {
   }
 };
 
-startServer();;
+startServer();
