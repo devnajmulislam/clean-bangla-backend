@@ -5,6 +5,7 @@ import collectionRequestRouter from '../modules/collectionRequest/collectionRequ
 import operatorCollectionRequestRouter from '../modules/collectionRequest/operatorCollectionRequest.route.js';
 import notificationRouter from '../modules/notification/notification.route.js';
 import operatorRouter from '../modules/operator/operator.route.js';
+import paymentRouter from '../modules/payment/payment.route.js';
 import serviceAreaRouter from '../modules/serviceArea/serviceArea.route.js';
 import userRouter from '../modules/user/user.route.js';
 import wasteCategoryRouter from '../modules/wasteCategory/wasteCategory.route.js';
@@ -26,6 +27,7 @@ router.use('/service-areas', serviceAreaRouter);
 router.use('/collection-requests', collectionRequestRouter);
 router.use('/admin/collection-requests', adminCollectionRequestRouter);
 router.use('/operator', operatorCollectionRequestRouter);
+router.use('/payments', paymentRouter);
 router.use('/notifications', notificationRouter);
 
 if (env.NODE_ENV !== 'production') {

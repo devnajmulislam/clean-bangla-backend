@@ -40,11 +40,17 @@ const rawAudience =
     ? getEnv('AUTH_AUDIENCE')
     : (process.env.AUTH_AUDIENCE ?? validatedFrontendUrl);
 
+const rawBackendUrl =
+  NODE_ENV === 'production'
+    ? getEnv('BACKEND_URL')
+    : (process.env.BACKEND_URL ?? `http://localhost:${process.env.PORT ?? 5000}`);
+
 export const env = {
   PORT: Number(process.env.PORT ?? 5000),
   NODE_ENV,
   DATABASE_URL: getEnv('DATABASE_URL'),
   FRONTEND_URL: validatedFrontendUrl,
+  BACKEND_URL: validateUrl(rawBackendUrl, 'BACKEND_URL'),
   AUTH_JWKS_URL: validateUrl(rawJwksUrl, 'AUTH_JWKS_URL'),
   AUTH_ISSUER: validateUrl(rawIssuer, 'AUTH_ISSUER'),
   AUTH_AUDIENCE: validateUrl(rawAudience, 'AUTH_AUDIENCE'),
@@ -60,4 +66,15 @@ export const env = {
     NODE_ENV === 'production'
       ? getEnv('CLOUDINARY_API_SECRET')
       : (process.env.CLOUDINARY_API_SECRET ?? ''),
+  SSLCOMMERZ_STORE_ID:
+    NODE_ENV === 'production'
+      ? getEnv('SSLCOMMERZ_STORE_ID')
+      : (process.env.SSLCOMMERZ_STORE_ID ?? ''),
+  SSLCOMMERZ_STORE_PASSWORD:
+    NODE_ENV === 'production'
+      ? getEnv('SSLCOMMERZ_STORE_PASSWORD')
+      : (process.env.SSLCOMMERZ_STORE_PASSWORD ?? ''),
+  SSLCOMMERZ_IS_LIVE: process.env.SSLCOMMERZ_IS_LIVE === 'true',
+  SSLCOMMERZ_API_BASE_URL:
+    process.env.SSLCOMMERZ_API_BASE_URL ?? 'https://sandbox.sslcommerz.com',
 };
