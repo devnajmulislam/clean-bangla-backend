@@ -44,7 +44,7 @@ src/
 | Module | Endpoints | Access |
 | --- | --- | --- |
 | Health | `GET /health` | Public |
-| Users | `GET /users/me`, `PATCH /users/me` | Authenticated |
+| Users | `GET /users/me`, `PATCH /users/me`, `PATCH /users/me/avatar` | Authenticated |
 | Operators | `POST/GET /operators`, `GET/PATCH/DELETE /operators/:id`, `PATCH /operators/:id/status` | `ADMIN` |
 | Waste Categories | `GET /waste-categories/public`, CRUD + `/status` + `/upload-image` | Public read / `ADMIN` write |
 | Service Areas | `GET /service-areas/public`, CRUD + `/status` | Public read / `ADMIN` write |
@@ -85,26 +85,37 @@ GEMINI_API_KEY=your-gemini-api-key
 GEMINI_MODEL=gemini-2.5-flash
 ```
 
-## Admin Bootstrap (One-Time Setup)
+## Admin & Demo Bootstrap
 
-There is no public Admin registration and no default hardcoded Admin account. To create the initial `ADMIN` account safely, set `ADMIN_NAME`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` (and optional `ADMIN_PHONE`) in your shell environment and run:
+There is no public Admin registration and no default hardcoded Admin account. Detailed instructions are in [`docs/ADMIN_BOOTSTRAP.md`](./docs/ADMIN_BOOTSTRAP.md).
+
+- Running `npm run seed:admin` defaults to a **read-only dry-run** (zero writes).
+- Database creation requires explicit interactive confirmation:
 
 ```bash
-npm run seed:admin
+npm run seed:admin -- --prompt-password --execute --confirm-admin-bootstrap
 ```
 
-The script refuses to create a second Admin if an Admin account already exists.
+The script refuses to create a second Admin if an `ADMIN` account already exists or promote an existing `CUSTOMER`/`OPERATOR`.
+
+For isolated optional demo evaluator accounts, configure `DEMO_<ROLE>_EMAIL` and `DEMO_<ROLE>_PASSWORD` in `.env` (never using your personal Admin email) and run:
+
+```bash
+npm run seed:demo -- --execute --confirm-demo-accounts
+```
+
+Demo accounts are marked `isDemo: true`, isolated from real production records in Admin views/analytics, and blocked from Admin catalog/operator mutations.
 
 ## External Services & Sandbox Setup
 
 ### SSLCOMMERZ (Sandbox)
-- Set `SSLCOMMERZ_IS_LIVE=false`, `SSLCOMMERZ_STORE_ID`, and `SSLCOMMERZ_STORE_PASSWORD`.
+- Set `SSLCOMMERZ_IS_LIVE=false`, `SSLCOMMERZ_STORE_ID`, and `SSLCOMMERZ_STORE_PASSWORD`. Production environments (`NODE_ENV=production`) always lock payment gateway calls to `https://sandbox.sslcommerz.com`.
 - Set `BACKEND_URL` to your publicly reachable backend URL (or `http://localhost:5000` locally) so SSLCOMMERZ posts to:
   - Success: `${BACKEND_URL}/api/v1/payments/sslcommerz/success`
   - Fail: `${BACKEND_URL}/api/v1/payments/sslcommerz/fail`
   - Cancel: `${BACKEND_URL}/api/v1/payments/sslcommerz/cancel`
   - IPN: `${BACKEND_URL}/api/v1/payments/sslcommerz/ipn`
-- All callbacks verify the transaction server-to-server via SSLCOMMERZ's Order Validation API before marking any request `PAID`.
+- All callbacks verify the transaction server-to-server via SSLCOMMERZ's Order Validation / Transaction Query API before marking any request `PAID`.
 
 ### Cloudinary
 - Configure `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`.
@@ -112,7 +123,7 @@ The script refuses to create a second Admin if an Admin account already exists.
 
 ### Gemini AI
 - Configure `GEMINI_API_KEY` (and optional `GEMINI_MODEL`, default `gemini-2.5-flash`) exclusively on the backend.
-- Note: `aiRateLimit` (`20 req/min/IP`) uses an in-memory `Map`, which is per-instance in serverless environments like Vercel Functions.
+- Note: `aiRateLimit` (`20 req/min/IP`) uses an in-memory `Map`, which is per-instance in serverless environments like Vercel Functions, and live replies require active Gemini API quota/billing on the configured Google Cloud project.
 
 ## Commands
 
@@ -120,11 +131,12 @@ The script refuses to create a second Admin if an Admin account already exists.
 # Development server
 npm run dev
 
-# Type-check
+# Type-check & automated tests (after build)
 npm run type-check
-
-# Production build & start
 npm run build
+node --test tests/*.test.mjs
+
+# Production start
 npm run start
 ```
 
@@ -133,4 +145,4 @@ npm run start
 1. Provision MongoDB Atlas and configure all production environment variables (`NODE_ENV=production`, `DATABASE_URL`, `FRONTEND_URL`, `BACKEND_URL`, `AUTH_JWKS_URL`, `AUTH_ISSUER`, `AUTH_AUDIENCE`, Cloudinary, SSLCOMMERZ, and Gemini keys).
 2. For **Vercel**, `vercel.json` routes all requests to `api/index.ts`, which reuses a cached Mongoose connection (`src/config/db.ts`) and delegates to the Express `app` (`src/app.ts`) without calling `app.listen()`.
 3. For standard Node.js hosting, run `npm run build` and start with `npm run start`.
-4. Run `npm run seed:admin` once to bootstrap the initial Admin account.
+4. Run `npm run seed:admin -- --prompt-password --execute --confirm-admin-bootstrap` once to bootstrap the initial Admin account.
