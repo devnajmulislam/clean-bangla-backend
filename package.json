@@ -9,7 +9,8 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "type-check": "tsc --noEmit",
-    "seed:admin": "tsx src/scripts/seedAdmin.ts"
+    "seed:admin": "tsx src/scripts/seedAdmin.ts",
+    "migrate:payment-index": "tsx src/scripts/migratePaymentIndex.ts"
   },
   "keywords": [],
   "author": "",
