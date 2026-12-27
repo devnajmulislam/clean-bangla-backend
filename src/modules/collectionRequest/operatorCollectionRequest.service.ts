@@ -659,15 +659,141 @@ export const recordCollection = async (
   return getOperatorRequestById(operatorId, String(finalDoc._id));
 };
 
-export const processRecycling = async (
+export interface ProcessRecyclingDeps {
+  findRequestById: (
+    requestObjectId: mongoose.Types.ObjectId,
+  ) => Promise<ICollectionRequest | null>;
+  applyCategoryProcessing: (params: {
+    requestObjectId: mongoose.Types.ObjectId;
+    operatorObjectId: mongoose.Types.ObjectId;
+    elemMatchPreconditions: Record<string, unknown>[];
+    setFields: Record<string, unknown>;
+    arrayFilters: Record<string, unknown>[];
+    session?: ClientSession;
+  }) => Promise<ICollectionRequest | null>;
+  markRequestCompleted: (params: {
+    requestObjectId: mongoose.Types.ObjectId;
+    operatorObjectId: mongoose.Types.ObjectId;
+    session?: ClientSession;
+  }) => Promise<ICollectionRequest | null>;
+  rollbackCategoryProcessing: (params: {
+    requestObjectId: mongoose.Types.ObjectId;
+    operatorObjectId: mongoose.Types.ObjectId;
+    rollbackSetFields: Record<string, unknown>;
+    rollbackArrayFilters: Record<string, unknown>[];
+    revertCompleted: boolean;
+    stepStart: Date;
+  }) => Promise<void>;
+  recordCompletedHistory: (
+    input: {
+      requestId: mongoose.Types.ObjectId;
+      status: 'COMPLETED';
+      changedBy: mongoose.Types.ObjectId;
+      changedByRole: 'OPERATOR';
+      note: string;
+    },
+    session?: ClientSession,
+  ) => Promise<unknown>;
+  sendNotification: typeof createNotificationSafe;
+  startSession: () => Promise<ClientSession>;
+  loadDetails: (
+    operatorId: string,
+    requestId: string,
+  ) => Promise<OperatorCollectionRequestDetailsDTO>;
+}
+
+const defaultProcessRecyclingDeps: ProcessRecyclingDeps = {
+  findRequestById: (requestObjectId) =>
+    CollectionRequest.findById(requestObjectId),
+  applyCategoryProcessing: ({
+    requestObjectId,
+    operatorObjectId,
+    elemMatchPreconditions,
+    setFields,
+    arrayFilters,
+    session,
+  }) =>
+    CollectionRequest.findOneAndUpdate(
+      {
+        _id: requestObjectId,
+        assignedOperatorId: operatorObjectId,
+        requestStatus: 'PAID',
+        paymentStatus: 'PAID',
+        $and: elemMatchPreconditions,
+      },
+      { $set: setFields },
+      { new: true, arrayFilters, session },
+    ),
+  markRequestCompleted: ({ requestObjectId, operatorObjectId, session }) =>
+    CollectionRequest.findOneAndUpdate(
+      {
+        _id: requestObjectId,
+        assignedOperatorId: operatorObjectId,
+        requestStatus: 'PAID',
+        paymentStatus: 'PAID',
+        wasteItems: {
+          $not: { $elemMatch: { processingStatus: { $ne: 'PROCESSED' } } },
+        },
+      },
+      { $set: { requestStatus: 'COMPLETED' } },
+      { new: true, session },
+    ),
+  rollbackCategoryProcessing: async ({
+    requestObjectId,
+    operatorObjectId,
+    rollbackSetFields,
+    rollbackArrayFilters,
+    revertCompleted,
+    stepStart,
+  }) => {
+    await CollectionRequest.updateOne(
+      {
+        _id: requestObjectId,
+        assignedOperatorId: operatorObjectId,
+      },
+      {
+        $set: rollbackSetFields,
+      },
+      { arrayFilters: rollbackArrayFilters },
+    );
+    if (revertCompleted) {
+      await CollectionRequest.updateOne(
+        {
+          _id: requestObjectId,
+          assignedOperatorId: operatorObjectId,
+          requestStatus: 'COMPLETED',
+        },
+        { $set: { requestStatus: 'PAID' } },
+      );
+      await RequestStatusHistory.deleteMany({
+        requestId: requestObjectId,
+        status: 'COMPLETED',
+        createdAt: { $gte: stepStart },
+      });
+    }
+  },
+  recordCompletedHistory: (input, session) =>
+    recordStatusHistory(input, session),
+  sendNotification: createNotificationSafe,
+  startSession: () => mongoose.startSession(),
+  loadDetails: (operatorId, requestId) =>
+    getOperatorRequestById(operatorId, requestId),
+};
+
+export const processRecyclingWithDeps = async (
   operatorId: string,
   requestId: string,
   payload: ProcessRecyclingInput,
+  deps: Partial<ProcessRecyclingDeps> = {},
 ): Promise<OperatorCollectionRequestDetailsDTO> => {
+  const resolved: ProcessRecyclingDeps = {
+    ...defaultProcessRecyclingDeps,
+    ...deps,
+  };
   const operatorObjectId = parseObjectId(operatorId, 'operator ID');
   const requestObjectId = parseObjectId(requestId, 'request ID');
 
-  const existing = await CollectionRequest.findById(requestObjectId);
+  const existing = await resolved.findRequestById(requestObjectId);
   if (!existing) {
     throw new AppError(404, 'Collection request not found');
   }
@@ -729,100 +855,209 @@ export const processRecycling = async (
     }
   }
 
-  const submittedMap = new Map(
-    payload.wasteItems.map((i) => [i.categoryId, i]),
-  );
   const now = new Date();
+  const elemMatchPreconditions: Record<string, unknown>[] = [];
+  const setFields: Record<string, unknown> = {};
+  const arrayFilters: Record<string, unknown>[] = [];
+  const rollbackSetFields: Record<string, unknown> = {};
+  const rollbackArrayFilters: Record<string, unknown>[] = [];
 
-  const updatedWasteItems = existing.wasteItems.map((snapshot) => {
-    const sub = submittedMap.get(String(snapshot.categoryId));
-    if (!sub) {
-      return snapshot;
-    }
+  payload.wasteItems.forEach((sub, idx) => {
+    const alias = `item${idx}`;
+    const catObjectId = new mongoose.Types.ObjectId(sub.categoryId);
+    const snapshot = itemMap.get(sub.categoryId);
 
-    return {
-      categoryId: snapshot.categoryId,
-      categoryName: snapshot.categoryName,
-      categoryImage: snapshot.categoryImage,
-      estimatedWeight: snapshot.estimatedWeight,
-      pricePerKg: snapshot.pricePerKg,
-      estimatedFee: snapshot.estimatedFee,
-      actualWeight: snapshot.actualWeight,
-      finalFee: snapshot.finalFee,
-      recyclableWeight: Number(sub.recyclableWeight.toFixed(2)),
-      nonRecyclableWeight: Number(sub.nonRecyclableWeight.toFixed(2)),
-      processingStatus: 'PROCESSED' as const,
-      processingNotes: sub.processingNotes ?? null,
-      recyclingCenter: sub.recyclingCenter ?? null,
-      processedAt: now,
-      processedBy: operatorObjectId,
-    };
-  });
-
-  const allProcessed = updatedWasteItems.every(
-    (item) => item.processingStatus === 'PROCESSED',
-  );
-  const nextRequestStatus = allProcessed ? 'COMPLETED' : 'PAID';
-
-  const pendingPreconditions = payload.wasteItems.map((i) => ({
-    wasteItems: {
-      $elemMatch: {
-        categoryId: new mongoose.Types.ObjectId(i.categoryId),
-        processingStatus: 'PENDING',
+    elemMatchPreconditions.push({
+      wasteItems: {
+        $elemMatch: {
+          categoryId: catObjectId,
+          processingStatus: 'PENDING',
+        },
       },
-    },
-  }));
-
-  const updated = await CollectionRequest.findOneAndUpdate(
-    {
-      _id: requestObjectId,
-      assignedOperatorId: operatorObjectId,
-      requestStatus: 'PAID',
-      paymentStatus: 'PAID',
-      $and: pendingPreconditions,
-    },
-    {
-      $set: {
-        wasteItems: updatedWasteItems,
-        requestStatus: nextRequestStatus,
-      },
-    },
-    { new: true },
-  );
-
-  if (!updated) {
-    throw new AppError(
-      409,
-      'One or more categories have already been processed or request status changed',
-    );
-  }
-
-  if (allProcessed) {
-    await recordStatusHistory({
-      requestId: updated._id as mongoose.Types.ObjectId,
-      status: 'COMPLETED',
-      changedBy: operatorObjectId,
-      changedByRole: 'OPERATOR',
-      note: 'All waste categories processed and recycled. Request completed.',
     });
 
+    setFields[`wasteItems.$[${alias}].recyclableWeight`] = Number(
+      sub.recyclableWeight.toFixed(2),
+    );
+    setFields[`wasteItems.$[${alias}].nonRecyclableWeight`] = Number(
+      sub.nonRecyclableWeight.toFixed(2),
+    );
+    setFields[`wasteItems.$[${alias}].processingStatus`] = 'PROCESSED';
+    setFields[`wasteItems.$[${alias}].processingNotes`] =
+      sub.processingNotes ?? null;
+    setFields[`wasteItems.$[${alias}].recyclingCenter`] =
+      sub.recyclingCenter ?? null;
+    setFields[`wasteItems.$[${alias}].processedAt`] = now;
+    setFields[`wasteItems.$[${alias}].processedBy`] = operatorObjectId;
+
+    arrayFilters.push({
+      [`${alias}.categoryId`]: catObjectId,
+      [`${alias}.processingStatus`]: 'PENDING',
+    });
+
+    rollbackSetFields[`wasteItems.$[${alias}].recyclableWeight`] =
+      snapshot?.recyclableWeight ?? null;
+    rollbackSetFields[`wasteItems.$[${alias}].nonRecyclableWeight`] =
+      snapshot?.nonRecyclableWeight ?? null;
+    rollbackSetFields[`wasteItems.$[${alias}].processingStatus`] =
+      snapshot?.processingStatus ?? 'PENDING';
+    rollbackSetFields[`wasteItems.$[${alias}].processingNotes`] =
+      snapshot?.processingNotes ?? null;
+    rollbackSetFields[`wasteItems.$[${alias}].recyclingCenter`] =
+      snapshot?.recyclingCenter ?? null;
+    rollbackSetFields[`wasteItems.$[${alias}].processedAt`] =
+      snapshot?.processedAt ?? null;
+    rollbackSetFields[`wasteItems.$[${alias}].processedBy`] =
+      snapshot?.processedBy ?? null;
+
+    rollbackArrayFilters.push({
+      [`${alias}.categoryId`]: catObjectId,
+      [`${alias}.processingStatus`]: 'PROCESSED',
+    });
+  });
+
+  const runProcessingTransitions = async (
+    session?: ClientSession,
+    onCompletedFlag?: () => void,
+  ): Promise<{
+    updated: ICollectionRequest;
+    completedNow: boolean;
+  }> => {
+    const updated = await resolved.applyCategoryProcessing({
+      requestObjectId,
+      operatorObjectId,
+      elemMatchPreconditions,
+      setFields,
+      arrayFilters,
+      session,
+    });
+
+    if (!updated) {
+      const latest = await resolved.findRequestById(requestObjectId);
+      if (!latest) {
+        throw new AppError(404, 'Collection request not found');
+      }
+      if (
+        !latest.assignedOperatorId ||
+        String(latest.assignedOperatorId) !== String(operatorObjectId)
+      ) {
+        throw new AppError(
+          403,
+          'Forbidden: this collection request is not assigned to you',
+        );
+      }
+      throw new AppError(
+        409,
+        'One or more categories have already been processed or request status changed',
+      );
+    }
+
+    const allProcessed = updated.wasteItems.every(
+      (item) => item.processingStatus === 'PROCESSED',
+    );
+
+    if (!allProcessed) {
+      return { updated, completedNow: false };
+    }
+
+    const completedDoc = await resolved.markRequestCompleted({
+      requestObjectId,
+      operatorObjectId,
+      session,
+    });
+
+    if (!completedDoc) {
+      return { updated, completedNow: false };
+    }
+
+    onCompletedFlag?.();
+
+    await resolved.recordCompletedHistory(
+      {
+        requestId: completedDoc._id as mongoose.Types.ObjectId,
+        status: 'COMPLETED',
+        changedBy: operatorObjectId,
+        changedByRole: 'OPERATOR',
+        note: 'All waste categories processed and recycled. Request completed.',
+      },
+      session,
+    );
+
+    return { updated: completedDoc, completedNow: true };
+  };
+
+  let result: { updated: ICollectionRequest; completedNow: boolean } | null =
+    null;
+  const session = await resolved.startSession();
+  try {
+    try {
+      await session.withTransaction(async () => {
+        result = await runProcessingTransitions(session);
+      });
+    } catch (txError) {
+      const isTxUnsupported =
+        txError instanceof Error &&
+        (txError.message.includes('Transaction numbers are only allowed') ||
+          txError.message.includes('replica set'));
+
+      if (!isTxUnsupported) {
+        throw txError;
+      }
+
+      const stepStart = new Date();
+      let markedCompleted = false;
+      try {
+        result = await runProcessingTransitions(undefined, () => {
+          markedCompleted = true;
+        });
+      } catch (standaloneErr) {
+        await resolved.rollbackCategoryProcessing({
+          requestObjectId,
+          operatorObjectId,
+          rollbackSetFields,
+          rollbackArrayFilters,
+          revertCompleted: markedCompleted,
+          stepStart,
+        });
+        throw standaloneErr;
+      }
+    }
+  } finally {
+    await session.endSession();
+  }
+
+  if (!result) {
+    throw new AppError(500, 'Failed to process recycling details');
+  }
+
+  const finalResult: { updated: ICollectionRequest; completedNow: boolean } =
+    result;
+
+  if (finalResult.completedNow) {
     await Promise.all([
-      createNotificationSafe({
-        userId: updated.customerId,
+      resolved.sendNotification({
+        userId: finalResult.updated.customerId,
         title: 'Recycling Completed',
-        message: `All waste categories for your request ${updated.requestNumber} have been processed and completed.`,
+        message: `All waste categories for your request ${finalResult.updated.requestNumber} have been processed and completed.`,
         type: 'STATUS_UPDATE',
-        relatedRequestId: updated._id as mongoose.Types.ObjectId,
+        relatedRequestId: finalResult.updated._id as mongoose.Types.ObjectId,
       }),
-      createNotificationSafe({
+      resolved.sendNotification({
         userId: operatorObjectId,
         title: 'Request Completed',
-        message: `You have completed recycling processing for request ${updated.requestNumber}.`,
+        message: `You have completed recycling processing for request ${finalResult.updated.requestNumber}.`,
         type: 'STATUS_UPDATE',
-        relatedRequestId: updated._id as mongoose.Types.ObjectId,
+        relatedRequestId: finalResult.updated._id as mongoose.Types.ObjectId,
       }),
     ]);
   }
 
-  return getOperatorRequestById(operatorId, String(updated._id));
+  return resolved.loadDetails(operatorId, String(finalResult.updated._id));
 };
+
+export const processRecycling = async (
+  operatorId: string,
+  requestId: string,
+  payload: ProcessRecyclingInput,
+): Promise<OperatorCollectionRequestDetailsDTO> =>
+  processRecyclingWithDeps(operatorId, requestId, payload);
