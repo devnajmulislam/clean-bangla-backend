@@ -425,6 +425,59 @@ export const schedulePickup = async (
   return getOperatorRequestById(operatorId, String(updated._id));
 };
 
+export function calculateCollectionFinancials(
+  snapshots: ICollectionRequest['wasteItems'],
+  submittedItems: RecordCollectionInput['wasteItems'],
+) {
+  const submittedMap = new Map(
+    submittedItems.map((i) => [i.categoryId, i.actualWeight]),
+  );
+
+  let actualTotalWeight = 0;
+  let finalTotalFee = 0;
+
+  const updatedWasteItems = snapshots.map((snapshot) => {
+    const catIdStr = String(snapshot.categoryId);
+    const submittedWeight = submittedMap.get(catIdStr);
+    if (submittedWeight === undefined) {
+      throw new AppError(
+        400,
+        `Missing actual weight for category ${snapshot.categoryName}`,
+      );
+    }
+
+    const actualWeight = Number(submittedWeight.toFixed(2));
+    // Always use the immutable pricePerKg stored in the request snapshot
+    const finalItemFee = Number(
+      (actualWeight * snapshot.pricePerKg).toFixed(2),
+    );
+
+    actualTotalWeight = Number((actualTotalWeight + actualWeight).toFixed(2));
+    finalTotalFee = Number((finalTotalFee + finalItemFee).toFixed(2));
+
+    return {
+      categoryId: snapshot.categoryId,
+      categoryName: snapshot.categoryName,
+      categoryImage: snapshot.categoryImage,
+      estimatedWeight: snapshot.estimatedWeight,
+      pricePerKg: snapshot.pricePerKg,
+      estimatedFee: snapshot.estimatedFee,
+      actualWeight,
+      finalFee: finalItemFee,
+      recyclableWeight: snapshot.recyclableWeight,
+      nonRecyclableWeight: snapshot.nonRecyclableWeight,
+      processingStatus: snapshot.processingStatus,
+      processingNotes: snapshot.processingNotes,
+    };
+  });
+
+  return {
+    updatedWasteItems,
+    actualTotalWeight,
+    finalTotalFee,
+  };
+}
+
 export const recordCollection = async (
   operatorId: string,
   requestId: string,
@@ -472,45 +525,8 @@ export const recordCollection = async (
     );
   }
 
-  const submittedMap = new Map(
-    payload.wasteItems.map((i) => [i.categoryId, i.actualWeight]),
-  );
-
-  let actualTotalWeight = 0;
-  let finalTotalFee = 0;
-
-  const updatedWasteItems = existing.wasteItems.map((snapshot) => {
-    const catIdStr = String(snapshot.categoryId);
-    const submittedWeight = submittedMap.get(catIdStr);
-    if (submittedWeight === undefined) {
-      throw new AppError(
-        400,
-        `Missing actual weight for category ${snapshot.categoryName}`,
-      );
-    }
-
-    const actualWeight = Number(submittedWeight.toFixed(2));
-    // Always use the immutable pricePerKg stored in the request snapshot
-    const finalItemFee = Number((actualWeight * snapshot.pricePerKg).toFixed(2));
-
-    actualTotalWeight = Number((actualTotalWeight + actualWeight).toFixed(2));
-    finalTotalFee = Number((finalTotalFee + finalItemFee).toFixed(2));
-
-    return {
-      categoryId: snapshot.categoryId,
-      categoryName: snapshot.categoryName,
-      categoryImage: snapshot.categoryImage,
-      estimatedWeight: snapshot.estimatedWeight,
-      pricePerKg: snapshot.pricePerKg,
-      estimatedFee: snapshot.estimatedFee,
-      actualWeight,
-      finalFee: finalItemFee,
-      recyclableWeight: snapshot.recyclableWeight,
-      nonRecyclableWeight: snapshot.nonRecyclableWeight,
-      processingStatus: snapshot.processingStatus,
-      processingNotes: snapshot.processingNotes,
-    };
-  });
+  const { updatedWasteItems, actualTotalWeight, finalTotalFee } =
+    calculateCollectionFinancials(existing.wasteItems, payload.wasteItems);
 
   const now = new Date();
   const runCollectionTransitions = async (session?: ClientSession) => {
