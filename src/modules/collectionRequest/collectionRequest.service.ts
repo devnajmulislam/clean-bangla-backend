@@ -77,8 +77,68 @@ export interface CollectionRequestDTO {
   updatedAt: Date;
 }
 
+export interface SafeOperatorSummary {
+  id: string;
+  name: string;
+  phone: string | null;
+}
+
 export interface CollectionRequestDetailsDTO extends CollectionRequestDTO {
+  assignedOperator: SafeOperatorSummary | null;
   statusHistory: RequestStatusHistoryDTO[];
+}
+
+function normalizeOptionalString(
+  value: string | null | undefined,
+): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export interface RawOperatorRecord {
+  _id: unknown;
+  name?: unknown;
+  phone?: unknown;
+}
+
+function toSafeOperatorSummary(
+  doc: RawOperatorRecord | null | undefined,
+): SafeOperatorSummary | null {
+  if (!doc || !doc._id) {
+    return null;
+  }
+  const name = typeof doc.name === 'string' ? doc.name.trim() : '';
+  const phone =
+    typeof doc.phone === 'string' && doc.phone.trim() ? doc.phone.trim() : null;
+
+  if (!name && !phone) {
+    return null;
+  }
+
+  return {
+    id: String(doc._id),
+    name: name || 'Assigned Operator',
+    phone,
+  };
+}
+
+async function fetchOperatorRecordById(
+  operatorId: mongoose.Types.ObjectId,
+): Promise<RawOperatorRecord | null> {
+  const db = mongoose.connection.db;
+  if (!db) {
+    return null;
+  }
+
+  const doc = await db
+    .collection('users')
+    .findOne(
+      { _id: operatorId },
+      { projection: { _id: 1, name: 1, phone: 1 } },
+    );
+
+  return doc as RawOperatorRecord | null;
 }
 
 function toDTO(doc: ICollectionRequest): CollectionRequestDTO {
@@ -96,13 +156,13 @@ function toDTO(doc: ICollectionRequest): CollectionRequestDTO {
       estimatedWeight: item.estimatedWeight,
       pricePerKg: item.pricePerKg,
       estimatedFee: item.estimatedFee,
-      actualWeight: item.actualWeight,
+      actualWeight: item.actualWeight ?? null,
       finalFee: item.finalFee ?? null,
-      recyclableWeight: item.recyclableWeight,
-      nonRecyclableWeight: item.nonRecyclableWeight,
+      recyclableWeight: item.recyclableWeight ?? null,
+      nonRecyclableWeight: item.nonRecyclableWeight ?? null,
       processingStatus: item.processingStatus,
-      processingNotes: item.processingNotes,
-      recyclingCenter: item.recyclingCenter ?? null,
+      processingNotes: normalizeOptionalString(item.processingNotes),
+      recyclingCenter: normalizeOptionalString(item.recyclingCenter),
       processedAt: item.processedAt ?? null,
     })),
     pickupAddress: {
@@ -114,17 +174,17 @@ function toDTO(doc: ICollectionRequest): CollectionRequestDTO {
     },
     preferredPickupDate: doc.preferredPickupDate,
     preferredPickupTime: doc.preferredPickupTime,
-    specialInstructions: doc.specialInstructions,
-    description: doc.description,
-    wasteImage: doc.wasteImage,
+    specialInstructions: normalizeOptionalString(doc.specialInstructions),
+    description: normalizeOptionalString(doc.description),
+    wasteImage: normalizeOptionalString(doc.wasteImage),
     estimatedTotalWeight: doc.estimatedTotalWeight,
     estimatedTotalFee: doc.estimatedTotalFee,
-    actualTotalWeight: doc.actualTotalWeight,
-    finalTotalFee: doc.finalTotalFee,
-    collectionProofImage: doc.collectionProofImage,
-    collectionNotes: doc.collectionNotes,
-    collectionDate: doc.collectionDate,
-    rejectionReason: doc.rejectionReason,
+    actualTotalWeight: doc.actualTotalWeight ?? null,
+    finalTotalFee: doc.finalTotalFee ?? null,
+    collectionProofImage: normalizeOptionalString(doc.collectionProofImage),
+    collectionNotes: normalizeOptionalString(doc.collectionNotes),
+    collectionDate: doc.collectionDate ?? null,
+    rejectionReason: normalizeOptionalString(doc.rejectionReason),
     requestStatus: doc.requestStatus,
     paymentStatus: doc.paymentStatus,
     createdAt: doc.createdAt,
@@ -392,14 +452,57 @@ export const listMyRequests = async (
   };
 };
 
-export const getMyRequestById = async (
+export interface GetMyRequestByIdDeps {
+  findRequestById: (
+    requestObjectId: mongoose.Types.ObjectId,
+  ) => Promise<ICollectionRequest | null>;
+  findOperatorById: (
+    operatorObjectId: mongoose.Types.ObjectId,
+  ) => Promise<RawOperatorRecord | null>;
+  getHistory: (
+    requestId: mongoose.Types.ObjectId,
+  ) => Promise<RequestStatusHistoryDTO[]>;
+}
+
+const defaultGetMyRequestByIdDeps: GetMyRequestByIdDeps = {
+  findRequestById: (requestObjectId) =>
+    CollectionRequest.findById(requestObjectId).exec(),
+  findOperatorById: (operatorObjectId) =>
+    fetchOperatorRecordById(operatorObjectId),
+  getHistory: (requestId) => getHistoryByRequestId(requestId),
+};
+
+async function buildCustomerRequestDetailsDTO(
+  doc: ICollectionRequest,
+  deps: Pick<GetMyRequestByIdDeps, 'findOperatorById' | 'getHistory'>,
+): Promise<CollectionRequestDetailsDTO> {
+  const [statusHistory, rawOperator] = await Promise.all([
+    deps.getHistory(doc._id as mongoose.Types.ObjectId),
+    doc.assignedOperatorId
+      ? deps.findOperatorById(doc.assignedOperatorId)
+      : Promise.resolve(null),
+  ]);
+
+  return {
+    ...toDTO(doc),
+    assignedOperator: toSafeOperatorSummary(rawOperator),
+    statusHistory,
+  };
+}
+
+export const getMyRequestByIdWithDeps = async (
   customerId: string,
   requestId: string,
+  deps: Partial<GetMyRequestByIdDeps> = {},
 ): Promise<CollectionRequestDetailsDTO> => {
+  const resolved: GetMyRequestByIdDeps = {
+    ...defaultGetMyRequestByIdDeps,
+    ...deps,
+  };
   const customerObjectId = parseObjectId(customerId, 'customer ID');
   const requestObjectId = parseObjectId(requestId, 'request ID');
 
-  const doc = await CollectionRequest.findById(requestObjectId);
+  const doc = await resolved.findRequestById(requestObjectId);
   if (!doc) {
     throw new AppError(404, 'Collection request not found');
   }
@@ -411,21 +514,23 @@ export const getMyRequestById = async (
     );
   }
 
-  const statusHistory = await getHistoryByRequestId(
-    doc._id as mongoose.Types.ObjectId,
-  );
-
-  return {
-    ...toDTO(doc),
-    statusHistory,
-  };
+  return buildCustomerRequestDetailsDTO(doc, resolved);
 };
+
+export const getMyRequestById = async (
+  customerId: string,
+  requestId: string,
+): Promise<CollectionRequestDetailsDTO> =>
+  getMyRequestByIdWithDeps(customerId, requestId);
 
 export interface CancelMyRequestDeps {
   findRequestById: (
     requestObjectId: mongoose.Types.ObjectId,
     session?: ClientSession,
   ) => Promise<ICollectionRequest | null>;
+  findOperatorById: (
+    operatorObjectId: mongoose.Types.ObjectId,
+  ) => Promise<RawOperatorRecord | null>;
   cancelIfEligible: (params: {
     requestObjectId: mongoose.Types.ObjectId;
     customerObjectId: mongoose.Types.ObjectId;
@@ -495,6 +600,8 @@ const defaultCancelMyRequestDeps: CancelMyRequestDeps = {
   recordCancelledHistory: (input, session) =>
     recordStatusHistory(input, session),
   sendNotification: createNotificationSafe,
+  findOperatorById: (operatorObjectId) =>
+    fetchOperatorRecordById(operatorObjectId),
   startSession: () => mongoose.startSession(),
   getHistory: (requestId) => getHistoryByRequestId(requestId),
 };
@@ -648,14 +755,7 @@ export const cancelMyRequestWithDeps = async (
     });
   }
 
-  const statusHistory = await resolved.getHistory(
-    updatedDoc._id as mongoose.Types.ObjectId,
-  );
-
-  return {
-    ...toDTO(updatedDoc),
-    statusHistory,
-  };
+  return buildCustomerRequestDetailsDTO(updatedDoc, resolved);
 };
 
 export const cancelMyRequest = async (
