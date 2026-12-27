@@ -1,6 +1,7 @@
 import mongoose, { type ClientSession } from 'mongoose';
 import AppError from '../../errors/AppError.js';
 import { deleteCloudinaryImage } from '../../utils/cloudinary.js';
+import { createNotificationSafe } from '../notification/notification.service.js';
 import {
   recordStatusHistory,
   RequestStatusHistory,
@@ -21,7 +22,13 @@ import type {
   ListMyRequestsQuery,
 } from './collectionRequest.validation.js';
 
-const CANCELLABLE_STATUSES = new Set(['REQUESTED', 'APPROVED', 'SCHEDULED']);
+const CANCELLABLE_STATUS_LIST: ICollectionRequest['requestStatus'][] = [
+  'REQUESTED',
+  'APPROVED',
+  'SCHEDULED',
+];
+
+const CANCELLABLE_STATUSES = new Set<string>(CANCELLABLE_STATUS_LIST);
 
 export interface CollectionRequestDTO {
   id: string;
@@ -414,57 +421,246 @@ export const getMyRequestById = async (
   };
 };
 
-export const cancelMyRequest = async (
+export interface CancelMyRequestDeps {
+  findRequestById: (
+    requestObjectId: mongoose.Types.ObjectId,
+    session?: ClientSession,
+  ) => Promise<ICollectionRequest | null>;
+  cancelIfEligible: (params: {
+    requestObjectId: mongoose.Types.ObjectId;
+    customerObjectId: mongoose.Types.ObjectId;
+    session?: ClientSession;
+  }) => Promise<ICollectionRequest | null>;
+  rollbackCancellation: (params: {
+    requestObjectId: mongoose.Types.ObjectId;
+    customerObjectId: mongoose.Types.ObjectId;
+    previousStatus: ICollectionRequest['requestStatus'];
+    stepStart: Date;
+  }) => Promise<void>;
+  recordCancelledHistory: (
+    input: {
+      requestId: mongoose.Types.ObjectId;
+      status: 'CANCELLED';
+      changedBy: mongoose.Types.ObjectId;
+      changedByRole: 'CUSTOMER';
+      note: string;
+    },
+    session?: ClientSession,
+  ) => Promise<unknown>;
+  sendNotification: typeof createNotificationSafe;
+  startSession: () => Promise<ClientSession>;
+  getHistory: (
+    requestId: mongoose.Types.ObjectId,
+  ) => Promise<RequestStatusHistoryDTO[]>;
+}
+
+const defaultCancelMyRequestDeps: CancelMyRequestDeps = {
+  findRequestById: async (requestObjectId, session) => {
+    const query = CollectionRequest.findById(requestObjectId);
+    if (session) {
+      query.session(session);
+    }
+    return query.exec();
+  },
+  cancelIfEligible: async ({ requestObjectId, customerObjectId, session }) =>
+    CollectionRequest.findOneAndUpdate(
+      {
+        _id: requestObjectId,
+        customerId: customerObjectId,
+        requestStatus: { $in: CANCELLABLE_STATUS_LIST },
+      },
+      { $set: { requestStatus: 'CANCELLED' } },
+      session ? { new: false, session } : { new: false },
+    ).exec(),
+  rollbackCancellation: async ({
+    requestObjectId,
+    customerObjectId,
+    previousStatus,
+    stepStart,
+  }) => {
+    await CollectionRequest.updateOne(
+      {
+        _id: requestObjectId,
+        customerId: customerObjectId,
+        requestStatus: 'CANCELLED',
+      },
+      { $set: { requestStatus: previousStatus } },
+    );
+    await RequestStatusHistory.deleteMany({
+      requestId: requestObjectId,
+      status: 'CANCELLED',
+      createdAt: { $gte: stepStart },
+    });
+  },
+  recordCancelledHistory: (input, session) =>
+    recordStatusHistory(input, session),
+  sendNotification: createNotificationSafe,
+  startSession: () => mongoose.startSession(),
+  getHistory: (requestId) => getHistoryByRequestId(requestId),
+};
+
+export const cancelMyRequestWithDeps = async (
   customerId: string,
   requestId: string,
   reason?: string,
+  deps: Partial<CancelMyRequestDeps> = {},
 ): Promise<CollectionRequestDetailsDTO> => {
+  const resolved: CancelMyRequestDeps = {
+    ...defaultCancelMyRequestDeps,
+    ...deps,
+  };
   const customerObjectId = parseObjectId(customerId, 'customer ID');
   const requestObjectId = parseObjectId(requestId, 'request ID');
 
-  const doc = await CollectionRequest.findById(requestObjectId);
-  if (!doc) {
+  const initialDoc = await resolved.findRequestById(requestObjectId);
+  if (!initialDoc) {
     throw new AppError(404, 'Collection request not found');
   }
 
-  if (String(doc.customerId) !== String(customerObjectId)) {
+  if (String(initialDoc.customerId) !== String(customerObjectId)) {
     throw new AppError(
       403,
       'Forbidden: you can only cancel your own collection requests',
     );
   }
 
-  if (!CANCELLABLE_STATUSES.has(doc.requestStatus)) {
+  if (!CANCELLABLE_STATUSES.has(initialDoc.requestStatus)) {
+    if (initialDoc.requestStatus === 'CANCELLED') {
+      throw new AppError(409, 'Collection request has already been cancelled');
+    }
     throw new AppError(
       400,
-      `Cannot cancel a request with status ${doc.requestStatus}`,
+      `Cannot cancel a request with status ${initialDoc.requestStatus}`,
     );
   }
 
-  const updated = await CollectionRequest.findByIdAndUpdate(
-    requestObjectId,
-    { $set: { requestStatus: 'CANCELLED' } },
-    { new: true },
-  );
+  const runCancellation = async (
+    session?: ClientSession,
+    onCancelled?: (previous: ICollectionRequest) => void,
+  ): Promise<{
+    previousDoc: ICollectionRequest;
+    updatedDoc: ICollectionRequest;
+  }> => {
+    const previousDoc = await resolved.cancelIfEligible({
+      requestObjectId,
+      customerObjectId,
+      session,
+    });
 
-  if (!updated) {
-    throw new AppError(404, 'Collection request not found');
+    if (!previousDoc) {
+      const latest = await resolved.findRequestById(requestObjectId, session);
+      if (!latest) {
+        throw new AppError(404, 'Collection request not found');
+      }
+      if (String(latest.customerId) !== String(customerObjectId)) {
+        throw new AppError(
+          403,
+          'Forbidden: you can only cancel your own collection requests',
+        );
+      }
+      throw new AppError(
+        409,
+        `Cannot cancel request: current status is already ${latest.requestStatus}`,
+      );
+    }
+
+    onCancelled?.(previousDoc);
+
+    await resolved.recordCancelledHistory(
+      {
+        requestId: previousDoc._id as mongoose.Types.ObjectId,
+        status: 'CANCELLED',
+        changedBy: customerObjectId,
+        changedByRole: 'CUSTOMER',
+        note: reason || 'Cancelled by customer',
+      },
+      session,
+    );
+
+    const updatedDoc =
+      (await resolved.findRequestById(requestObjectId, session)) ?? previousDoc;
+
+    return { previousDoc, updatedDoc };
+  };
+
+  let txResult: {
+    previousDoc: ICollectionRequest;
+    updatedDoc: ICollectionRequest;
+  } | null = null;
+
+  const session = await resolved.startSession();
+  try {
+    try {
+      await session.withTransaction(async () => {
+        txResult = await runCancellation(session);
+      });
+    } catch (txError) {
+      if (!isTransactionUnsupportedError(txError)) {
+        throw txError;
+      }
+
+      // Safe fallback for standalone MongoDB without replica-set transactions
+      const stepStart = new Date();
+      let cancelledByThisCall: ICollectionRequest | null = null;
+      try {
+        txResult = await runCancellation(undefined, (prev) => {
+          cancelledByThisCall = prev;
+        });
+      } catch (standaloneErr) {
+        if (cancelledByThisCall) {
+          const rollbackSource: ICollectionRequest = cancelledByThisCall;
+          await resolved.rollbackCancellation({
+            requestObjectId,
+            customerObjectId,
+            previousStatus: rollbackSource.requestStatus,
+            stepStart,
+          });
+        }
+        throw standaloneErr;
+      }
+    }
+  } finally {
+    await session.endSession();
   }
 
-  await RequestStatusHistory.create({
-    requestId: updated._id,
-    status: 'CANCELLED',
-    changedBy: customerObjectId,
-    changedByRole: 'CUSTOMER',
-    note: reason || 'Cancelled by customer',
-  });
+  if (!txResult) {
+    throw new AppError(500, 'Failed to cancel collection request');
+  }
 
-  const statusHistory = await getHistoryByRequestId(
-    updated._id as mongoose.Types.ObjectId,
+  const finalResult: {
+    previousDoc: ICollectionRequest;
+    updatedDoc: ICollectionRequest;
+  } = txResult;
+
+  const { previousDoc, updatedDoc } = finalResult;
+
+  if (
+    previousDoc.assignedOperatorId &&
+    (previousDoc.requestStatus === 'APPROVED' ||
+      previousDoc.requestStatus === 'SCHEDULED')
+  ) {
+    await resolved.sendNotification({
+      userId: previousDoc.assignedOperatorId,
+      title: 'Pickup Cancelled by Customer',
+      message: `Customer cancelled pickup request ${previousDoc.requestNumber}.`,
+      type: 'STATUS_UPDATE',
+      relatedRequestId: previousDoc._id as mongoose.Types.ObjectId,
+    });
+  }
+
+  const statusHistory = await resolved.getHistory(
+    updatedDoc._id as mongoose.Types.ObjectId,
   );
 
   return {
-    ...toDTO(updated),
+    ...toDTO(updatedDoc),
     statusHistory,
   };
 };
+
+export const cancelMyRequest = async (
+  customerId: string,
+  requestId: string,
+  reason?: string,
+): Promise<CollectionRequestDetailsDTO> =>
+  cancelMyRequestWithDeps(customerId, requestId, reason);
