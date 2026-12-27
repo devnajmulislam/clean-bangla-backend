@@ -254,14 +254,135 @@ async function settlePendingBeforeRetry(
   return 'RELEASED';
 }
 
-export const initiatePayment = async (
+export interface PaymentInitiationResult {
+  gatewayUrl: string;
+  transactionId: string;
+  amount: number;
+  currency: string;
+}
+
+export interface InitiatePaymentDeps {
+  findRequestById: (
+    requestObjectId: mongoose.Types.ObjectId,
+  ) => Promise<InstanceType<typeof CollectionRequest> | null>;
+  settlePendingBeforeRetry: (
+    requestObjectId: mongoose.Types.ObjectId,
+  ) => Promise<'PAID' | 'BLOCKED' | 'RELEASED'>;
+  lockRequestForPayment: (params: {
+    requestObjectId: mongoose.Types.ObjectId;
+    customerObjectId: mongoose.Types.ObjectId;
+    payableAmount: number;
+  }) => Promise<{ paymentStatus: string } | null>;
+  findCurrentRequestStatus: (
+    requestObjectId: mongoose.Types.ObjectId,
+  ) => Promise<{ paymentStatus: string; requestStatus: string } | null>;
+  findCustomerSummary: (customerObjectId: mongoose.Types.ObjectId) => Promise<{
+    name?: string | null;
+    email?: string | null;
+    phone?: string | null;
+  } | null>;
+  createPendingPayment: (params: {
+    transactionId: string;
+    requestObjectId: mongoose.Types.ObjectId;
+    requestNumber: string;
+    customerObjectId: mongoose.Types.ObjectId;
+    amount: number;
+  }) => Promise<IPayment>;
+  saveSessionKey: (paymentDoc: IPayment, sessionKey: string) => Promise<void>;
+  markPaymentInitFailed: (paymentId: mongoose.Types.ObjectId) => Promise<void>;
+  rollbackRequestLock: (params: {
+    requestObjectId: mongoose.Types.ObjectId;
+    nextPaymentStatus: string;
+  }) => Promise<void>;
+  createGatewaySession: typeof createSslCommerzSession;
+  backendUrl: string;
+}
+
+const defaultInitiatePaymentDeps: InitiatePaymentDeps = {
+  findRequestById: (requestObjectId) =>
+    CollectionRequest.findById(requestObjectId).exec(),
+  settlePendingBeforeRetry,
+  lockRequestForPayment: async ({
+    requestObjectId,
+    customerObjectId,
+    payableAmount,
+  }) =>
+    CollectionRequest.findOneAndUpdate(
+      {
+        _id: requestObjectId,
+        customerId: customerObjectId,
+        requestStatus: 'AWAITING_PAYMENT',
+        paymentStatus: { $in: ['UNPAID', 'FAILED'] },
+        finalTotalFee: payableAmount,
+      },
+      { $set: { paymentStatus: 'PENDING' } },
+      { new: false },
+    ).exec(),
+  findCurrentRequestStatus: (requestObjectId) =>
+    CollectionRequest.findById(requestObjectId)
+      .select('paymentStatus requestStatus')
+      .exec(),
+  findCustomerSummary: async (customerObjectId) => {
+    const db = mongoose.connection.db;
+    if (!db) return null;
+    const doc = await db
+      .collection('users')
+      .findOne(
+        { _id: customerObjectId },
+        { projection: { name: 1, email: 1, phone: 1 } },
+      );
+    return doc as { name?: string | null; email?: string | null; phone?: string | null } | null;
+  },
+  createPendingPayment: ({
+    transactionId,
+    requestObjectId,
+    requestNumber,
+    customerObjectId,
+    amount,
+  }) =>
+    Payment.create({
+      transactionId,
+      requestId: requestObjectId,
+      requestNumber,
+      customerId: customerObjectId,
+      amount,
+      currency: 'BDT',
+      status: 'PENDING',
+      gateway: 'SSLCOMMERZ',
+    }),
+  saveSessionKey: async (paymentDoc, sessionKey) => {
+    paymentDoc.sessionKey = sessionKey;
+    await paymentDoc.save();
+  },
+  markPaymentInitFailed: async (paymentId) => {
+    await Payment.updateOne(
+      { _id: paymentId, status: { $in: activeStatuses() } },
+      { $set: { status: 'FAILED', gatewayStatus: 'SESSION_INIT_FAILED' } },
+    ).catch(() => undefined);
+  },
+  rollbackRequestLock: async ({ requestObjectId, nextPaymentStatus }) => {
+    await CollectionRequest.updateOne(
+      { _id: requestObjectId, paymentStatus: 'PENDING' },
+      { $set: { paymentStatus: nextPaymentStatus } },
+    ).catch(() => undefined);
+  },
+  createGatewaySession: createSslCommerzSession,
+  backendUrl: env.BACKEND_URL,
+};
+
+export const initiatePaymentWithDeps = async (
   customerId: string,
   requestId: string,
-) => {
+  deps: Partial<InitiatePaymentDeps> = {},
+): Promise<PaymentInitiationResult> => {
+  const resolved: InitiatePaymentDeps = {
+    ...defaultInitiatePaymentDeps,
+    ...deps,
+  };
   const customerObjectId = parseObjectId(customerId, 'customer ID');
   const requestObjectId = parseObjectId(requestId, 'request ID');
 
-  const requestDoc = await CollectionRequest.findById(requestObjectId);
+  const requestDoc = await resolved.findRequestById(requestObjectId);
   if (!requestDoc) {
     throw new AppError(404, 'Collection request not found');
   }
@@ -300,7 +421,7 @@ export const initiatePayment = async (
   }
 
   if (requestDoc.paymentStatus === 'PENDING') {
-    const settled = await settlePendingBeforeRetry(requestObjectId);
+    const settled = await resolved.settlePendingBeforeRetry(requestObjectId);
     if (settled === 'PAID') {
       throw new AppError(400, 'This collection request has already been paid');
     }
@@ -315,22 +436,14 @@ export const initiatePayment = async (
   // Atomic lock: only one concurrent initiation can move the request to
   // PENDING. The fee is part of the filter so the locked amount is the one
   // that was validated above.
-  const lockedPrevious = await CollectionRequest.findOneAndUpdate(
-    {
-      _id: requestObjectId,
-      customerId: customerObjectId,
-      requestStatus: 'AWAITING_PAYMENT',
-      paymentStatus: { $in: ['UNPAID', 'FAILED'] },
-      finalTotalFee: payableAmount,
-    },
-    { $set: { paymentStatus: 'PENDING' } },
-    { new: false },
-  );
+  const lockedPrevious = await resolved.lockRequestForPayment({
+    requestObjectId,
+    customerObjectId,
+    payableAmount,
+  });
 
   if (!lockedPrevious) {
-    const current = await CollectionRequest.findById(requestObjectId).select(
-      'paymentStatus requestStatus',
-    );
+    const current = await resolved.findCurrentRequestStatus(requestObjectId);
     if (!current) {
       throw new AppError(404, 'Collection request not found');
     }
@@ -353,32 +466,21 @@ export const initiatePayment = async (
   let paymentDoc: IPayment | null = null;
 
   try {
-    const db = mongoose.connection.db;
-    const customerDoc = db
-      ? await db
-          .collection('users')
-          .findOne(
-            { _id: customerObjectId },
-            { projection: { name: 1, email: 1, phone: 1 } },
-          )
-      : null;
+    const customerDoc = await resolved.findCustomerSummary(customerObjectId);
 
     const transactionId = `TXN-${Date.now()}-${randomUUID().slice(0, 8).toUpperCase()}`;
 
-    paymentDoc = await Payment.create({
+    paymentDoc = await resolved.createPendingPayment({
       transactionId,
-      requestId: requestObjectId,
+      requestObjectId,
       requestNumber: requestDoc.requestNumber,
-      customerId: customerObjectId,
+      customerObjectId,
       amount: payableAmount,
-      currency: 'BDT',
-      status: 'PENDING',
-      gateway: 'SSLCOMMERZ',
     });
 
-    const callbackBase = `${env.BACKEND_URL}/api/v1/payments/sslcommerz`;
+    const callbackBase = `${resolved.backendUrl}/api/v1/payments/sslcommerz`;
 
-    const session = await createSslCommerzSession({
+    const session = await resolved.createGatewaySession({
       tranId: transactionId,
       amount: payableAmount,
       currency: 'BDT',
@@ -403,8 +505,7 @@ export const initiatePayment = async (
       ipnUrl: `${callbackBase}/ipn`,
     });
 
-    paymentDoc.sessionKey = session.sessionKey;
-    await paymentDoc.save();
+    await resolved.saveSessionKey(paymentDoc, session.sessionKey);
 
     return {
       gatewayUrl: session.gatewayPageUrl,
@@ -414,33 +515,213 @@ export const initiatePayment = async (
     };
   } catch (err) {
     if (paymentDoc) {
-      await Payment.updateOne(
-        { _id: paymentDoc._id, status: { $in: activeStatuses() } },
-        { $set: { status: 'FAILED', gatewayStatus: 'SESSION_INIT_FAILED' } },
-      ).catch(() => undefined);
+      await resolved.markPaymentInitFailed(
+        paymentDoc._id as mongoose.Types.ObjectId,
+      );
     }
 
     // Roll the lock back: a payment record exists -> FAILED (retry allowed);
     // nothing was created -> restore the previous status exactly.
-    await CollectionRequest.updateOne(
-      { _id: requestObjectId, paymentStatus: 'PENDING' },
-      { $set: { paymentStatus: paymentDoc ? 'FAILED' : previousPaymentStatus } },
-    ).catch(() => undefined);
+    await resolved.rollbackRequestLock({
+      requestObjectId,
+      nextPaymentStatus: paymentDoc ? 'FAILED' : previousPaymentStatus,
+    });
 
     throw err;
   }
 };
 
-export const verifyAndFinalizePayment = async (
+export const initiatePayment = async (
+  customerId: string,
+  requestId: string,
+) => initiatePaymentWithDeps(customerId, requestId);
+
+export interface VerifyAndFinalizePaymentDeps {
+  findPaymentByTranId: (tranId: string) => Promise<IPayment | null>;
+  validateTransaction: typeof validateSslCommerzTransaction;
+  markValidationMismatch: (params: {
+    payment: IPayment;
+    valId: string;
+    validationStatus: string;
+    gatewayPayload: Record<string, unknown>;
+    validation: Awaited<ReturnType<typeof validateSslCommerzTransaction>>;
+  }) => Promise<void>;
+  finalizePaidTransaction: (params: {
+    payment: IPayment;
+    valId: string;
+    validation: Awaited<ReturnType<typeof validateSslCommerzTransaction>>;
+    gatewayPayload: Record<string, unknown>;
+  }) => Promise<InstanceType<typeof CollectionRequest> | null>;
+  sendNotification: typeof createNotificationSafe;
+}
+
+const defaultVerifyAndFinalizePaymentDeps: VerifyAndFinalizePaymentDeps = {
+  findPaymentByTranId: (tranId) => Payment.findOne({ transactionId: tranId }).exec(),
+  validateTransaction: validateSslCommerzTransaction,
+  markValidationMismatch: async ({
+    payment,
+    valId,
+    validationStatus,
+    gatewayPayload,
+    validation,
+  }) => {
+    await Payment.updateOne(
+      { _id: payment._id, status: { $in: ['INITIATED', 'PENDING'] } },
+      {
+        $set: {
+          status: 'FAILED',
+          valId,
+          gatewayStatus: `VALIDATION_MISMATCH:${validationStatus}`,
+          gatewayResponse: { callback: gatewayPayload, validation },
+        },
+      },
+    );
+    await releaseRequestPaymentLock(payment.requestId);
+  },
+  finalizePaidTransaction: async ({
+    payment,
+    valId,
+    validation,
+    gatewayPayload,
+  }) => {
+    const now = new Date();
+    const applyPaidUpdate = async (session?: ClientSession) => {
+      const paidPayment = await Payment.findOneAndUpdate(
+        {
+          _id: payment._id,
+          status: { $in: ['INITIATED', 'PENDING', 'FAILED', 'CANCELLED'] },
+        },
+        {
+          $set: {
+            status: 'PAID',
+            valId,
+            bankTranId:
+              typeof validation.bank_tran_id === 'string'
+                ? validation.bank_tran_id
+                : null,
+            cardType:
+              typeof validation.card_type === 'string'
+                ? validation.card_type
+                : null,
+            gatewayStatus: validation.status,
+            gatewayResponse: { callback: gatewayPayload, validation },
+            paidAt: now,
+          },
+        },
+        { new: true, session },
+      );
+
+      if (!paidPayment) {
+        return null;
+      }
+
+      const updatedReq = await CollectionRequest.findOneAndUpdate(
+        {
+          _id: payment.requestId,
+          requestStatus: 'AWAITING_PAYMENT',
+          paymentStatus: { $ne: 'PAID' },
+        },
+        {
+          $set: {
+            paymentStatus: 'PAID',
+            requestStatus: 'PAID',
+          },
+        },
+        { new: true, session },
+      );
+
+      if (!updatedReq) {
+        throw new AppError(
+          409,
+          'Collection request is already paid or not awaiting payment',
+        );
+      }
+
+      await recordStatusHistory(
+        {
+          requestId: updatedReq._id as mongoose.Types.ObjectId,
+          status: 'PAID',
+          changedBy: payment.customerId,
+          changedByRole: 'CUSTOMER',
+          note: `Payment verified via SSLCOMMERZ (${payment.transactionId}, ৳${payment.amount.toFixed(2)} ${payment.currency})`,
+        },
+        session,
+      );
+
+      return updatedReq;
+    };
+
+    let finalizedReq: InstanceType<typeof CollectionRequest> | null = null;
+    const session = await mongoose.startSession();
+    try {
+      try {
+        await session.withTransaction(async () => {
+          finalizedReq = await applyPaidUpdate(session);
+        });
+      } catch (txError) {
+        const isTxUnsupported =
+          txError instanceof Error &&
+          (txError.message.includes('Transaction numbers are only allowed') ||
+            txError.message.includes('replica set'));
+
+        if (!isTxUnsupported) {
+          throw txError;
+        }
+
+        const stepStart = new Date();
+        try {
+          finalizedReq = await applyPaidUpdate();
+        } catch (standaloneErr) {
+          await Payment.updateOne(
+            { _id: payment._id, status: 'PAID' },
+            { $set: { status: 'PENDING', paidAt: null } },
+          );
+          await CollectionRequest.updateOne(
+            { _id: payment.requestId, requestStatus: 'PAID' },
+            {
+              $set: {
+                requestStatus: 'AWAITING_PAYMENT',
+                paymentStatus: 'PENDING',
+              },
+            },
+          );
+          await RequestStatusHistory.deleteMany({
+            requestId: payment.requestId,
+            status: 'PAID',
+            createdAt: { $gte: stepStart },
+          });
+          throw standaloneErr;
+        }
+      }
+    } finally {
+      await session.endSession();
+    }
+
+    return finalizedReq;
+  },
+  sendNotification: createNotificationSafe,
+};
+
+export const verifyAndFinalizePaymentWithDeps = async (
   tranId: string,
   valId: string,
   gatewayPayload: Record<string, unknown>,
-): Promise<{ status: 'PAID' | 'ALREADY_PAID' | 'FAILED'; transactionId: string; requestId: string }> => {
+  deps: Partial<VerifyAndFinalizePaymentDeps> = {},
+): Promise<{
+  status: 'PAID' | 'ALREADY_PAID' | 'FAILED';
+  transactionId: string;
+  requestId: string;
+}> => {
+  const resolved: VerifyAndFinalizePaymentDeps = {
+    ...defaultVerifyAndFinalizePaymentDeps,
+    ...deps,
+  };
+
   if (!isValidTransactionId(tranId)) {
     throw new AppError(400, 'Invalid transaction ID');
   }
 
-  const payment = await Payment.findOne({ transactionId: tranId });
+  const payment = await resolved.findPaymentByTranId(tranId);
   if (!payment) {
     throw new AppError(404, 'Payment transaction not found');
   }
@@ -454,7 +735,7 @@ export const verifyAndFinalizePayment = async (
     };
   }
 
-  const validation = await validateSslCommerzTransaction(valId);
+  const validation = await resolved.validateTransaction(valId);
   const isValidStatus =
     validation.status === 'VALID' || validation.status === 'VALIDATED';
 
@@ -478,151 +759,42 @@ export const verifyAndFinalizePayment = async (
     // currency differs is recorded as a terminal mismatch. A bad/forged/foreign
     // val_id (invalid status or different tran_id) must never change state.
     if (isValidStatus && matchesTranId) {
-      await Payment.updateOne(
-        { _id: payment._id, status: { $in: ['INITIATED', 'PENDING'] } },
-        {
-          $set: {
-            status: 'FAILED',
-            valId,
-            gatewayStatus: `VALIDATION_MISMATCH:${validation.status}`,
-            gatewayResponse: { callback: gatewayPayload, validation },
-          },
-        },
-      );
-      await releaseRequestPaymentLock(payment.requestId);
+      await resolved.markValidationMismatch({
+        payment,
+        valId,
+        validationStatus: validation.status,
+        gatewayPayload,
+        validation,
+      });
     }
     throw new AppError(400, 'Payment validation failed or mismatched');
   }
 
-  const now = new Date();
-  let updatedToPaid = false;
+  const finalizedReq = await resolved.finalizePaidTransaction({
+    payment,
+    valId,
+    validation,
+    gatewayPayload,
+  });
 
-  const applyPaidUpdate = async (session?: ClientSession) => {
-    const paidPayment = await Payment.findOneAndUpdate(
-      {
-        _id: payment._id,
-        status: { $in: ['INITIATED', 'PENDING', 'FAILED', 'CANCELLED'] },
-      },
-      {
-        $set: {
-          status: 'PAID',
-          valId,
-          bankTranId:
-            typeof validation.bank_tran_id === 'string'
-              ? validation.bank_tran_id
-              : null,
-          cardType:
-            typeof validation.card_type === 'string'
-              ? validation.card_type
-              : null,
-          gatewayStatus: validation.status,
-          gatewayResponse: { callback: gatewayPayload, validation },
-          paidAt: now,
-        },
-      },
-      { new: true, session },
-    );
-
-    if (!paidPayment) {
-      return null;
-    }
-
-    const updatedReq = await CollectionRequest.findOneAndUpdate(
-      {
-        _id: payment.requestId,
-        requestStatus: 'AWAITING_PAYMENT',
-        paymentStatus: { $ne: 'PAID' },
-      },
-      {
-        $set: {
-          paymentStatus: 'PAID',
-          requestStatus: 'PAID',
-        },
-      },
-      { new: true, session },
-    );
-
-    if (!updatedReq) {
-      throw new AppError(
-        409,
-        'Collection request is already paid or not awaiting payment',
-      );
-    }
-
-    await recordStatusHistory(
-      {
-        requestId: updatedReq._id as mongoose.Types.ObjectId,
-        status: 'PAID',
-        changedBy: payment.customerId,
-        changedByRole: 'CUSTOMER',
-        note: `Payment verified via SSLCOMMERZ (${payment.transactionId}, ৳${payment.amount.toFixed(2)} ${payment.currency})`,
-      },
-      session,
-    );
-
-    return updatedReq;
-  };
-
-  let finalizedReq = null;
-  const session = await mongoose.startSession();
-  try {
-    try {
-      await session.withTransaction(async () => {
-        finalizedReq = await applyPaidUpdate(session);
-      });
-    } catch (txError) {
-      const isTxUnsupported =
-        txError instanceof Error &&
-        (txError.message.includes('Transaction numbers are only allowed') ||
-          txError.message.includes('replica set'));
-
-      if (!isTxUnsupported) {
-        throw txError;
-      }
-
-      const stepStart = new Date();
-      try {
-        finalizedReq = await applyPaidUpdate();
-      } catch (standaloneErr) {
-        await Payment.updateOne(
-          { _id: payment._id, status: 'PAID' },
-          { $set: { status: 'PENDING', paidAt: null } },
-        );
-        await CollectionRequest.updateOne(
-          { _id: payment.requestId, requestStatus: 'PAID' },
-          { $set: { requestStatus: 'AWAITING_PAYMENT', paymentStatus: 'PENDING' } },
-        );
-        await RequestStatusHistory.deleteMany({
-          requestId: payment.requestId,
-          status: 'PAID',
-          createdAt: { $gte: stepStart },
-        });
-        throw standaloneErr;
-      }
-    }
-  } finally {
-    await session.endSession();
-  }
-
-  updatedToPaid = Boolean(finalizedReq);
+  const updatedToPaid = Boolean(finalizedReq);
 
   if (updatedToPaid && finalizedReq) {
-    const reqDoc = finalizedReq as InstanceType<typeof CollectionRequest>;
-    await createNotificationSafe({
-      userId: reqDoc.customerId,
+    await resolved.sendNotification({
+      userId: finalizedReq.customerId,
       title: 'Payment Successful',
-      message: `Your payment of ৳${payment.amount.toFixed(2)} for request ${reqDoc.requestNumber} has been verified.`,
+      message: `Your payment of ৳${payment.amount.toFixed(2)} for request ${finalizedReq.requestNumber} has been verified.`,
       type: 'PAYMENT',
-      relatedRequestId: reqDoc._id as mongoose.Types.ObjectId,
+      relatedRequestId: finalizedReq._id as mongoose.Types.ObjectId,
     });
 
-    if (reqDoc.assignedOperatorId) {
-      await createNotificationSafe({
-        userId: reqDoc.assignedOperatorId,
+    if (finalizedReq.assignedOperatorId) {
+      await resolved.sendNotification({
+        userId: finalizedReq.assignedOperatorId,
         title: 'Customer Payment Received',
-        message: `Payment for request ${reqDoc.requestNumber} has been completed.`,
+        message: `Payment for request ${finalizedReq.requestNumber} has been completed.`,
         type: 'PAYMENT',
-        relatedRequestId: reqDoc._id as mongoose.Types.ObjectId,
+        relatedRequestId: finalizedReq._id as mongoose.Types.ObjectId,
       });
     }
   }
@@ -634,14 +806,42 @@ export const verifyAndFinalizePayment = async (
   };
 };
 
-export const handlePaymentFailureOrCancel = async (
+export const verifyAndFinalizePayment = async (
   tranId: string,
+  valId: string,
+  gatewayPayload: Record<string, unknown>,
+) => verifyAndFinalizePaymentWithDeps(tranId, valId, gatewayPayload);
+
+export interface HandlePaymentFailureOrCancelDeps {
+  findPaymentByTranId: (tranId: string) => Promise<IPayment | null>;
+  reconcileWithGateway: (payment: IPayment) => Promise<GatewayVerdict>;
+  findPaymentById: (
+    paymentId: unknown,
+  ) => Promise<{ status: string } | null>;
+}
+
+const defaultHandlePaymentFailureOrCancelDeps: HandlePaymentFailureOrCancelDeps =
+  {
+    findPaymentByTranId: (tranId) =>
+      Payment.findOne({ transactionId: tranId }).exec(),
+    reconcileWithGateway: reconcilePaymentWithGateway,
+    findPaymentById: (paymentId) => Payment.findById(paymentId).exec(),
+  };
+
+export const handlePaymentFailureOrCancelWithDeps = async (
+  tranId: string,
+  deps: Partial<HandlePaymentFailureOrCancelDeps> = {},
 ): Promise<{ transactionId: string; requestId: string; status: string }> => {
+  const resolved: HandlePaymentFailureOrCancelDeps = {
+    ...defaultHandlePaymentFailureOrCancelDeps,
+    ...deps,
+  };
+
   if (!isValidTransactionId(tranId)) {
     throw new AppError(400, 'Invalid transaction ID');
   }
 
-  const payment = await Payment.findOne({ transactionId: tranId });
+  const payment = await resolved.findPaymentByTranId(tranId);
   if (!payment) {
     throw new AppError(404, 'Payment transaction not found');
   }
@@ -660,9 +860,9 @@ export const handlePaymentFailureOrCancel = async (
   // The unauthenticated fail/cancel/IPN callback is only a hint. State changes
   // only after the gateway confirms the outcome server to server; if the
   // gateway cannot confirm, the payment stays PENDING.
-  await reconcilePaymentWithGateway(payment);
+  await resolved.reconcileWithGateway(payment);
 
-  const fresh = await Payment.findById(payment._id);
+  const fresh = await resolved.findPaymentById(payment._id);
   const settled = fresh?.status ?? payment.status;
   return summarize(
     settled === 'PAID' || settled === 'FAILED' || settled === 'CANCELLED'
@@ -670,6 +870,9 @@ export const handlePaymentFailureOrCancel = async (
       : 'PENDING',
   );
 };
+
+export const handlePaymentFailureOrCancel = async (tranId: string) =>
+  handlePaymentFailureOrCancelWithDeps(tranId);
 
 export interface GetMyPaymentsDeps {
   findPayments: (params: {
