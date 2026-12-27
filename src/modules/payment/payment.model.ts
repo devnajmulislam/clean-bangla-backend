@@ -42,7 +42,6 @@ const paymentSchema = new Schema<IPayment>(
       type: Schema.Types.ObjectId,
       ref: 'CollectionRequest',
       required: true,
-      index: true,
     },
     requestNumber: {
       type: String,
