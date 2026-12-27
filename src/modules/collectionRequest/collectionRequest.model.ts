@@ -50,6 +50,8 @@ export interface ICollectionRequest extends Document {
   wasteImagePublicId?: string | null;
   estimatedTotalWeight: number;
   estimatedTotalFee: number;
+  idempotencyKey?: string | null;
+  submissionFingerprint?: string | null;
   actualTotalWeight: number | null;
   finalTotalFee: number | null;
   collectionProofImage: string | null;
@@ -71,7 +73,7 @@ const wasteItemSnapshotSchema = new Schema<IWasteItemSnapshot>(
     },
     categoryName: { type: String, required: true, trim: true },
     categoryImage: { type: String, required: true, trim: true },
-    estimatedWeight: { type: Number, required: true, min: 0.1 },
+    estimatedWeight: { type: Number, required: true, min: 0.01 },
     pricePerKg: { type: Number, required: true, min: 0.01 },
     estimatedFee: { type: Number, required: true, min: 0 },
     actualWeight: { type: Number, default: null },
@@ -145,8 +147,10 @@ const collectionRequestSchema = new Schema<ICollectionRequest>(
     description: { type: String, default: null, trim: true },
     wasteImage: { type: String, default: null, trim: true },
     wasteImagePublicId: { type: String, default: null, trim: true },
-    estimatedTotalWeight: { type: Number, required: true, min: 0.1 },
+    estimatedTotalWeight: { type: Number, required: true, min: 0.01 },
     estimatedTotalFee: { type: Number, required: true, min: 0 },
+    idempotencyKey: { type: String, default: null },
+    submissionFingerprint: { type: String, default: null },
     actualTotalWeight: { type: Number, default: null },
     finalTotalFee: { type: Number, default: null },
     collectionProofImage: { type: String, default: null },

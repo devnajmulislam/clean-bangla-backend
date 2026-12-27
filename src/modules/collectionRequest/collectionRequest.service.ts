@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import mongoose, { type ClientSession } from 'mongoose';
 import AppError from '../../errors/AppError.js';
 import { deleteCloudinaryImage } from '../../utils/cloudinary.js';
@@ -231,128 +232,236 @@ function isTransactionUnsupportedError(err: unknown): boolean {
   );
 }
 
-export const createCollectionRequest = async (
-  customerId: string,
+const DUPLICATE_FINGERPRINT_WINDOW_MS = 15_000;
+const IDEMPOTENCY_IN_PROGRESS_LEASE_MS = 60_000;
+const IDEMPOTENCY_COMPLETED_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface IdempotencyLockDoc {
+  _id: string;
+  customerId: mongoose.Types.ObjectId;
+  kind: 'IDEMPOTENCY_KEY' | 'FINGERPRINT';
+  status: 'IN_PROGRESS' | 'COMPLETED';
+  requestId: mongoose.Types.ObjectId | null;
+  expiresAt: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export type AcquireSubmissionLockResult =
+  | { status: 'ACQUIRED'; lockId: string }
+  | { status: 'IN_PROGRESS' }
+  | { status: 'COMPLETED'; requestId: mongoose.Types.ObjectId | null };
+
+export interface CreateCollectionRequestOptions {
+  idempotencyKey?: string;
+}
+
+export interface CreateCollectionRequestDeps {
+  findActiveServiceArea: (serviceAreaId: mongoose.Types.ObjectId) => Promise<{
+    _id: mongoose.Types.ObjectId;
+    name: string;
+  } | null>;
+  findActiveWasteCategories: (
+    categoryIds: mongoose.Types.ObjectId[],
+  ) => Promise<
+    Array<{
+      _id: mongoose.Types.ObjectId;
+      name: string;
+      image: string;
+      pricePerKg: number;
+    }>
+  >;
+  generateRequestNumber: () => Promise<string>;
+  findRequestById: (
+    requestObjectId: mongoose.Types.ObjectId,
+  ) => Promise<ICollectionRequest | null>;
+  acquireLock: (params: {
+    lockId: string;
+    customerObjectId: mongoose.Types.ObjectId;
+    kind: 'IDEMPOTENCY_KEY' | 'FINGERPRINT';
+  }) => Promise<AcquireSubmissionLockResult>;
+  completeLock: (params: {
+    lockId: string;
+    kind: 'IDEMPOTENCY_KEY' | 'FINGERPRINT';
+    requestId: mongoose.Types.ObjectId;
+  }) => Promise<void>;
+  releaseLock: (lockId: string) => Promise<void>;
+  createRequestAndHistory: (params: {
+    requestPayload: Record<string, unknown>;
+    customerObjectId: mongoose.Types.ObjectId;
+    location: string;
+  }) => Promise<ICollectionRequest>;
+  deleteImage: (publicId: string) => Promise<void>;
+}
+
+export function buildSubmissionFingerprint(
+  customerObjectId: mongoose.Types.ObjectId,
   payload: CreateCollectionRequestInput,
-): Promise<CollectionRequestDTO> => {
-  const customerObjectId = parseObjectId(customerId, 'customer ID');
-  const serviceAreaObjectId = parseObjectId(
-    payload.pickupAddress.serviceAreaId,
-    'service area ID',
-  );
-
-  // 1. Validate active service area
-  const serviceArea = await ServiceArea.findOne({
-    _id: serviceAreaObjectId,
-    isActive: true,
-  });
-  if (!serviceArea) {
-    if (payload.wasteImagePublicId) {
-      await deleteCloudinaryImage(payload.wasteImagePublicId);
-    }
-    throw new AppError(400, 'Selected service area is invalid or inactive');
-  }
-
-  // 2. Validate active waste categories and build immutable snapshots
-  const categoryIds = payload.wasteItems.map((i) =>
-    parseObjectId(i.categoryId, 'category ID'),
-  );
-  const categories = await WasteCategory.find({
-    _id: { $in: categoryIds },
-    isActive: true,
-  });
-
-  if (categories.length !== categoryIds.length) {
-    if (payload.wasteImagePublicId) {
-      await deleteCloudinaryImage(payload.wasteImagePublicId);
-    }
-    throw new AppError(
-      400,
-      'One or more selected waste categories are invalid or inactive',
-    );
-  }
-
-  const categoryMap = new Map(categories.map((c) => [String(c._id), c]));
-
-  let estimatedTotalWeight = 0;
-  let estimatedTotalFee = 0;
-
-  const wasteSnapshots: IWasteItemSnapshot[] = payload.wasteItems.map((item) => {
-    const category = categoryMap.get(item.categoryId);
-    if (!category) {
-      throw new AppError(400, 'Invalid waste category');
-    }
-
-    const weight = Number(item.estimatedWeight.toFixed(2));
-    const fee = Number((weight * category.pricePerKg).toFixed(2));
-    estimatedTotalWeight = Number((estimatedTotalWeight + weight).toFixed(2));
-    estimatedTotalFee = Number((estimatedTotalFee + fee).toFixed(2));
-
-    return {
-      categoryId: category._id as mongoose.Types.ObjectId,
-      categoryName: category.name,
-      categoryImage: category.image,
-      estimatedWeight: weight,
-      pricePerKg: category.pricePerKg,
-      estimatedFee: fee,
-      actualWeight: null,
-      finalFee: null,
-      recyclableWeight: null,
-      nonRecyclableWeight: null,
-      processingStatus: 'PENDING',
-      processingNotes: null,
-      recyclingCenter: null,
-      processedAt: null,
-      processedBy: null,
-    };
-  });
-
-  const requestNumber = await generateRequestNumber();
-  const pickupDate = new Date(`${payload.preferredPickupDate}T00:00:00.000Z`);
-
-  const requestPayload = {
-    requestNumber,
-    customerId: customerObjectId,
-    assignedOperatorId: null,
-    wasteItems: wasteSnapshots,
+): string {
+  const canonical = {
+    customerId: String(customerObjectId),
+    wasteItems: [...payload.wasteItems]
+      .sort((a, b) => a.categoryId.localeCompare(b.categoryId))
+      .map((item) => ({
+        categoryId: item.categoryId,
+        estimatedWeight: Number(item.estimatedWeight.toFixed(2)),
+      })),
     pickupAddress: {
-      addressDetails: payload.pickupAddress.addressDetails,
-      city: payload.pickupAddress.city,
-      district: payload.pickupAddress.district,
-      serviceAreaId: serviceArea._id as mongoose.Types.ObjectId,
-      serviceAreaName: serviceArea.name,
+      addressDetails: payload.pickupAddress.addressDetails.trim(),
+      city: payload.pickupAddress.city.trim(),
+      district: payload.pickupAddress.district.trim(),
+      serviceAreaId: payload.pickupAddress.serviceAreaId,
     },
-    preferredPickupDate: pickupDate,
-    preferredPickupTime: payload.preferredPickupTime,
-    specialInstructions: payload.specialInstructions ?? null,
-    description: payload.description ?? null,
-    wasteImage: payload.wasteImage ?? null,
-    wasteImagePublicId: payload.wasteImagePublicId ?? null,
-    estimatedTotalWeight,
-    estimatedTotalFee,
-    requestStatus: 'REQUESTED' as const,
-    paymentStatus: 'UNPAID' as const,
+    preferredPickupDate: payload.preferredPickupDate,
+    preferredPickupTime: payload.preferredPickupTime.trim(),
+    specialInstructions: payload.specialInstructions?.trim() ?? null,
+    description: payload.description?.trim() ?? null,
+    wasteImage: payload.wasteImage?.trim() ?? null,
   };
 
-  const persistWithSession = async (session?: ClientSession) => {
-    const [created] = await CollectionRequest.create([requestPayload], {
-      session,
-    });
-    await recordStatusHistory(
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+function isDuplicateKeyError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { code?: unknown }).code === 11000
+  );
+}
+
+const defaultCreateCollectionRequestDeps: CreateCollectionRequestDeps = {
+  findActiveServiceArea: (serviceAreaId) =>
+    ServiceArea.findOne({ _id: serviceAreaId, isActive: true }),
+  findActiveWasteCategories: (categoryIds) =>
+    WasteCategory.find({ _id: { $in: categoryIds }, isActive: true }),
+  generateRequestNumber,
+  findRequestById: (requestObjectId) =>
+    CollectionRequest.findById(requestObjectId).exec(),
+  acquireLock: async ({ lockId, customerObjectId, kind }) => {
+    const db = mongoose.connection.db;
+    if (!db) {
+      throw new AppError(500, 'Database connection is not ready');
+    }
+
+    const col = db.collection<IdempotencyLockDoc>('requestidempotencykeys');
+    const now = new Date();
+    const leaseMs =
+      kind === 'IDEMPOTENCY_KEY'
+        ? IDEMPOTENCY_IN_PROGRESS_LEASE_MS
+        : DUPLICATE_FINGERPRINT_WINDOW_MS;
+    const leaseEnd = new Date(now.getTime() + leaseMs);
+
+    try {
+      await col.insertOne({
+        _id: lockId,
+        customerId: customerObjectId,
+        kind,
+        status: 'IN_PROGRESS',
+        requestId: null,
+        expiresAt: leaseEnd,
+        createdAt: now,
+        updatedAt: now,
+      });
+      return { status: 'ACQUIRED', lockId };
+    } catch (err) {
+      if (!isDuplicateKeyError(err)) {
+        throw err;
+      }
+
+      const reclaimFilter =
+        kind === 'IDEMPOTENCY_KEY'
+          ? {
+              _id: lockId,
+              status: 'IN_PROGRESS' as const,
+              expiresAt: { $lte: now },
+            }
+          : {
+              _id: lockId,
+              expiresAt: { $lte: now },
+            };
+
+      const reclaimed = await col.findOneAndUpdate(
+        reclaimFilter,
+        {
+          $set: {
+            customerId: customerObjectId,
+            kind,
+            status: 'IN_PROGRESS',
+            requestId: null,
+            expiresAt: leaseEnd,
+            updatedAt: now,
+          },
+        },
+        { returnDocument: 'after' },
+      );
+
+      if (reclaimed) {
+        return { status: 'ACQUIRED', lockId };
+      }
+
+      const existing = await col.findOne({ _id: lockId });
+      if (existing?.status === 'COMPLETED') {
+        return {
+          status: 'COMPLETED',
+          requestId: existing.requestId ?? null,
+        };
+      }
+      return { status: 'IN_PROGRESS' };
+    }
+  },
+  completeLock: async ({ lockId, kind, requestId }) => {
+    const db = mongoose.connection.db;
+    if (!db) return;
+
+    const now = new Date();
+    const ttlMs =
+      kind === 'IDEMPOTENCY_KEY'
+        ? IDEMPOTENCY_COMPLETED_TTL_MS
+        : DUPLICATE_FINGERPRINT_WINDOW_MS;
+
+    await db.collection<IdempotencyLockDoc>('requestidempotencykeys').updateOne(
+      { _id: lockId, status: 'IN_PROGRESS' },
       {
-        requestId: created._id as mongoose.Types.ObjectId,
-        status: 'REQUESTED',
-        changedBy: customerObjectId,
-        changedByRole: 'CUSTOMER',
-        location: `${serviceArea.name}, ${payload.pickupAddress.city}`,
-        note: 'Pickup request submitted by customer',
+        $set: {
+          status: 'COMPLETED',
+          requestId,
+          expiresAt: new Date(now.getTime() + ttlMs),
+          updatedAt: now,
+        },
       },
-      session,
     );
-    return created;
-  };
+  },
+  releaseLock: async (lockId) => {
+    const db = mongoose.connection.db;
+    if (!db) return;
+    await db
+      .collection<IdempotencyLockDoc>('requestidempotencykeys')
+      .deleteOne({ _id: lockId, status: 'IN_PROGRESS' });
+  },
+  createRequestAndHistory: async ({
+    requestPayload,
+    customerObjectId,
+    location,
+  }) => {
+    const persistWithSession = async (session?: ClientSession) => {
+      const [created] = await CollectionRequest.create([requestPayload], {
+        session,
+      });
+      await recordStatusHistory(
+        {
+          requestId: created._id as mongoose.Types.ObjectId,
+          status: 'REQUESTED',
+          changedBy: customerObjectId,
+          changedByRole: 'CUSTOMER',
+          location,
+          note: 'Pickup request submitted by customer',
+        },
+        session,
+      );
+      return created;
+    };
 
-  try {
     const session = await mongoose.startSession();
     try {
       let createdDoc: ICollectionRequest | undefined;
@@ -362,7 +471,7 @@ export const createCollectionRequest = async (
       if (!createdDoc) {
         throw new AppError(500, 'Failed to create collection request');
       }
-      return toDTO(createdDoc);
+      return createdDoc;
     } catch (txError) {
       if (!isTransactionUnsupportedError(txError)) {
         throw txError;
@@ -375,24 +484,227 @@ export const createCollectionRequest = async (
           status: 'REQUESTED',
           changedBy: customerObjectId,
           changedByRole: 'CUSTOMER',
-          location: `${serviceArea.name}, ${payload.pickupAddress.city}`,
+          location,
           note: 'Pickup request submitted by customer',
         });
       } catch (histError) {
         await CollectionRequest.deleteOne({ _id: created._id });
         throw histError;
       }
-      return toDTO(created);
+      return created;
     } finally {
       await session.endSession();
     }
+  },
+  deleteImage: deleteCloudinaryImage,
+};
+
+export const createCollectionRequestWithDeps = async (
+  customerId: string,
+  payload: CreateCollectionRequestInput,
+  options: CreateCollectionRequestOptions = {},
+  deps: Partial<CreateCollectionRequestDeps> = {},
+): Promise<CollectionRequestDTO> => {
+  const resolved: CreateCollectionRequestDeps = {
+    ...defaultCreateCollectionRequestDeps,
+    ...deps,
+  };
+  const customerObjectId = parseObjectId(customerId, 'customer ID');
+  const serviceAreaObjectId = parseObjectId(
+    payload.pickupAddress.serviceAreaId,
+    'service area ID',
+  );
+
+  const normalizedIdempotencyKey =
+    typeof options.idempotencyKey === 'string' && options.idempotencyKey.trim()
+      ? options.idempotencyKey.trim()
+      : undefined;
+  const submissionFingerprint = buildSubmissionFingerprint(
+    customerObjectId,
+    payload,
+  );
+
+  const acquiredLocks: Array<{
+    lockId: string;
+    kind: 'IDEMPOTENCY_KEY' | 'FINGERPRINT';
+  }> = [];
+
+  const releaseAllAcquiredLocks = async () => {
+    await Promise.allSettled(
+      acquiredLocks.map((lock) => resolved.releaseLock(lock.lockId)),
+    );
+  };
+
+  if (normalizedIdempotencyKey) {
+    const idemLockId = `idem:${String(customerObjectId)}:${normalizedIdempotencyKey}`;
+    const idemLock = await resolved.acquireLock({
+      lockId: idemLockId,
+      customerObjectId,
+      kind: 'IDEMPOTENCY_KEY',
+    });
+
+    if (idemLock.status === 'COMPLETED' && idemLock.requestId) {
+      const existing = await resolved.findRequestById(idemLock.requestId);
+      if (existing) {
+        return toDTO(existing);
+      }
+      throw new AppError(
+        409,
+        'Duplicate pickup request detected. Please check My Requests.',
+      );
+    }
+
+    if (idemLock.status !== 'ACQUIRED') {
+      throw new AppError(
+        409,
+        'This pickup request is already being processed. Please wait a moment.',
+      );
+    }
+
+    acquiredLocks.push({ lockId: idemLockId, kind: 'IDEMPOTENCY_KEY' });
+  }
+
+  const fingerprintLockId = `fp:${String(customerObjectId)}:${submissionFingerprint}`;
+  const fingerprintLock = await resolved.acquireLock({
+    lockId: fingerprintLockId,
+    customerObjectId,
+    kind: 'FINGERPRINT',
+  });
+
+  if (fingerprintLock.status !== 'ACQUIRED') {
+    await releaseAllAcquiredLocks();
+    throw new AppError(
+      409,
+      'Duplicate pickup request detected. Please check My Requests before submitting again.',
+    );
+  }
+  acquiredLocks.push({ lockId: fingerprintLockId, kind: 'FINGERPRINT' });
+
+  try {
+    // 1. Validate active service area
+    const serviceArea = await resolved.findActiveServiceArea(
+      serviceAreaObjectId,
+    );
+    if (!serviceArea) {
+      throw new AppError(400, 'Selected service area is invalid or inactive');
+    }
+
+    // 2. Validate active waste categories and build immutable snapshots
+    const categoryIds = payload.wasteItems.map((i) =>
+      parseObjectId(i.categoryId, 'category ID'),
+    );
+    const categories = await resolved.findActiveWasteCategories(categoryIds);
+
+    if (categories.length !== categoryIds.length) {
+      throw new AppError(
+        400,
+        'One or more selected waste categories are invalid or inactive',
+      );
+    }
+
+    const categoryMap = new Map(categories.map((c) => [String(c._id), c]));
+
+    let estimatedTotalWeight = 0;
+    let estimatedTotalFee = 0;
+
+    const wasteSnapshots: IWasteItemSnapshot[] = payload.wasteItems.map(
+      (item) => {
+        const category = categoryMap.get(item.categoryId);
+        if (!category) {
+          throw new AppError(400, 'Invalid waste category');
+        }
+
+        const weight = Number(item.estimatedWeight.toFixed(2));
+        const fee = Number((weight * category.pricePerKg).toFixed(2));
+        estimatedTotalWeight = Number(
+          (estimatedTotalWeight + weight).toFixed(2),
+        );
+        estimatedTotalFee = Number((estimatedTotalFee + fee).toFixed(2));
+
+        return {
+          categoryId: category._id as mongoose.Types.ObjectId,
+          categoryName: category.name,
+          categoryImage: category.image,
+          estimatedWeight: weight,
+          pricePerKg: category.pricePerKg,
+          estimatedFee: fee,
+          actualWeight: null,
+          finalFee: null,
+          recyclableWeight: null,
+          nonRecyclableWeight: null,
+          processingStatus: 'PENDING',
+          processingNotes: null,
+          recyclingCenter: null,
+          processedAt: null,
+          processedBy: null,
+        };
+      },
+    );
+
+    const requestNumber = await resolved.generateRequestNumber();
+    const pickupDate = new Date(`${payload.preferredPickupDate}T00:00:00.000Z`);
+
+    const requestPayload = {
+      requestNumber,
+      customerId: customerObjectId,
+      assignedOperatorId: null,
+      wasteItems: wasteSnapshots,
+      pickupAddress: {
+        addressDetails: payload.pickupAddress.addressDetails,
+        city: payload.pickupAddress.city,
+        district: payload.pickupAddress.district,
+        serviceAreaId: serviceArea._id as mongoose.Types.ObjectId,
+        serviceAreaName: serviceArea.name,
+      },
+      preferredPickupDate: pickupDate,
+      preferredPickupTime: payload.preferredPickupTime,
+      specialInstructions: payload.specialInstructions ?? null,
+      description: payload.description ?? null,
+      wasteImage: payload.wasteImage ?? null,
+      wasteImagePublicId:
+        payload.wasteImage && payload.wasteImagePublicId
+          ? payload.wasteImagePublicId
+          : null,
+      estimatedTotalWeight,
+      estimatedTotalFee,
+      idempotencyKey: normalizedIdempotencyKey ?? null,
+      submissionFingerprint,
+      requestStatus: 'REQUESTED' as const,
+      paymentStatus: 'UNPAID' as const,
+    };
+
+    const created = await resolved.createRequestAndHistory({
+      requestPayload,
+      customerObjectId,
+      location: `${serviceArea.name}, ${payload.pickupAddress.city}`,
+    });
+
+    await Promise.all(
+      acquiredLocks.map((lock) =>
+        resolved.completeLock({
+          lockId: lock.lockId,
+          kind: lock.kind,
+          requestId: created._id as mongoose.Types.ObjectId,
+        }),
+      ),
+    );
+
+    return toDTO(created);
   } catch (error) {
-    if (payload.wasteImagePublicId) {
-      await deleteCloudinaryImage(payload.wasteImagePublicId);
+    await releaseAllAcquiredLocks();
+    if (payload.wasteImage && payload.wasteImagePublicId) {
+      await resolved.deleteImage(payload.wasteImagePublicId);
     }
     throw error;
   }
 };
+
+export const createCollectionRequest = async (
+  customerId: string,
+  payload: CreateCollectionRequestInput,
+  options: CreateCollectionRequestOptions = {},
+): Promise<CollectionRequestDTO> =>
+  createCollectionRequestWithDeps(customerId, payload, options);
 
 export const listMyRequests = async (
   customerId: string,

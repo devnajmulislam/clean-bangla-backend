@@ -9,6 +9,7 @@ import {
   cancelRequestSchema,
   createCollectionRequestSchema,
   listMyRequestsQuerySchema,
+  parseIdempotencyKeyHeader,
 } from './collectionRequest.validation.js';
 
 function getParamId(req: Request): string {
@@ -62,6 +63,10 @@ export const createCollectionRequest = catchAsync(
       throw new AppError(401, 'Authentication required');
     }
 
+    const idempotencyKey = parseIdempotencyKeyHeader(
+      req.header('idempotency-key'),
+    );
+
     const parsed = createCollectionRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       throw new AppError(
@@ -73,6 +78,7 @@ export const createCollectionRequest = catchAsync(
     const created = await collectionRequestService.createCollectionRequest(
       req.user.id,
       parsed.data,
+      { idempotencyKey },
     );
 
     sendResponse(res, {

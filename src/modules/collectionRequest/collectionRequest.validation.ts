@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { z } from 'zod';
+import AppError from '../../errors/AppError.js';
 import { REQUEST_STATUSES } from '../requestStatusHistory/requestStatusHistory.model.js';
 import { PAYMENT_STATUSES } from './collectionRequest.model.js';
 
@@ -13,8 +14,13 @@ const wasteItemInputSchema = z
     categoryId: objectIdString,
     estimatedWeight: z
       .number({ error: 'Estimated weight must be a number' })
-      .positive('Estimated weight must be greater than 0')
-      .max(5000, 'Estimated weight per category cannot exceed 5000 kg'),
+      .finite('Estimated weight must be a finite number')
+      .min(0.01, 'Estimated weight must be at least 0.01 kg')
+      .max(5000, 'Estimated weight per category cannot exceed 5000 kg')
+      .refine(
+        (val) => Math.abs(Math.round(val * 100) - val * 100) < 1e-6,
+        'Estimated weight can have at most 2 decimal places',
+      ),
   })
   .strict();
 
@@ -79,15 +85,59 @@ export const createCollectionRequestSchema = z
     wasteImage: z
       .string()
       .trim()
+      .max(1000, 'Waste image URL must not exceed 1000 characters')
       .url('Waste image must be a valid URL')
       .refine(
         (val) => val.startsWith('https://') || val.startsWith('http://'),
         'Waste image URL must use http or https',
       )
       .optional(),
-    wasteImagePublicId: z.string().trim().min(1).optional(),
+    wasteImagePublicId: z
+      .string()
+      .trim()
+      .min(1, 'Waste image public ID cannot be empty')
+      .max(300, 'Waste image public ID must not exceed 300 characters')
+      .refine(
+        (val) => /^[a-zA-Z0-9/_-]+$/.test(val) && !val.includes('..'),
+        'Invalid waste image public ID format',
+      )
+      .optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.wasteImagePublicId && !data.wasteImage) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['wasteImagePublicId'],
+        message:
+          'Waste image public ID cannot be provided without a waste image URL',
+      });
+    }
+  });
+
+const IDEMPOTENCY_KEY_REGEX = /^[a-zA-Z0-9._:-]{8,128}$/;
+
+export function parseIdempotencyKeyHeader(
+  rawHeader: unknown,
+): string | undefined {
+  if (rawHeader === undefined || rawHeader === null) {
+    return undefined;
+  }
+  if (typeof rawHeader !== 'string') {
+    throw new AppError(400, 'Invalid Idempotency-Key header');
+  }
+  const trimmed = rawHeader.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (!IDEMPOTENCY_KEY_REGEX.test(trimmed)) {
+    throw new AppError(
+      400,
+      'Idempotency-Key must be 8-128 characters using letters, numbers, dots, underscores, colons, or hyphens',
+    );
+  }
+  return trimmed;
+}
 
 export const listMyRequestsQuerySchema = z.object({
   search: z.string().trim().optional(),
