@@ -236,13 +236,13 @@ export const getMyPaymentByTransactionId = catchAsync(
     }
 
     const transactionId = req.params.transactionId;
-    if (typeof transactionId !== 'string' || !transactionId) {
+    if (typeof transactionId !== 'string' || !transactionId.trim()) {
       throw new AppError(400, 'Transaction ID is required');
     }
 
     const payment = await paymentService.getMyPaymentByTransactionId(
       req.user.id,
-      transactionId,
+      transactionId.trim(),
     );
 
     sendResponse(res, {

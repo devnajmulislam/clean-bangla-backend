@@ -33,11 +33,50 @@ export interface SafePaymentDTO {
   currency: string;
   status: string;
   gateway: string;
+  paymentMethod: string | null;
   bankTranId: string | null;
   cardType: string | null;
   paidAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
+}
+
+function normalizeOptionalString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function extractSafePaymentMethod(doc: IPayment): string | null {
+  const gatewayResp = doc.gatewayResponse;
+  if (gatewayResp && typeof gatewayResp === 'object') {
+    const record = gatewayResp as Record<string, unknown>;
+    const validation =
+      record.validation && typeof record.validation === 'object'
+        ? (record.validation as Record<string, unknown>)
+        : null;
+    const callback =
+      record.callback && typeof record.callback === 'object'
+        ? (record.callback as Record<string, unknown>)
+        : null;
+
+    const brandOrIssuer =
+      normalizeOptionalString(validation?.card_brand) ??
+      normalizeOptionalString(callback?.card_brand) ??
+      normalizeOptionalString(validation?.card_issuer) ??
+      normalizeOptionalString(callback?.card_issuer);
+    if (brandOrIssuer) {
+      return brandOrIssuer;
+    }
+  }
+
+  const cardType = normalizeOptionalString(doc.cardType);
+  if (cardType) {
+    const [methodPrefix] = cardType.split('-');
+    return normalizeOptionalString(methodPrefix) ?? cardType;
+  }
+
+  return null;
 }
 
 function toDTO(doc: IPayment): SafePaymentDTO {
@@ -51,9 +90,10 @@ function toDTO(doc: IPayment): SafePaymentDTO {
     currency: doc.currency,
     status: doc.status,
     gateway: doc.gateway,
-    bankTranId: doc.bankTranId,
-    cardType: doc.cardType,
-    paidAt: doc.paidAt,
+    paymentMethod: extractSafePaymentMethod(doc),
+    bankTranId: normalizeOptionalString(doc.bankTranId),
+    cardType: normalizeOptionalString(doc.cardType),
+    paidAt: doc.paidAt ?? null,
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
   };
@@ -631,10 +671,30 @@ export const handlePaymentFailureOrCancel = async (
   );
 };
 
-export const getMyPayments = async (
+export interface GetMyPaymentsDeps {
+  findPayments: (params: {
+    filter: Record<string, unknown>;
+    skip: number;
+    limit: number;
+  }) => Promise<IPayment[]>;
+  countPayments: (filter: Record<string, unknown>) => Promise<number>;
+}
+
+const defaultGetMyPaymentsDeps: GetMyPaymentsDeps = {
+  findPayments: ({ filter, skip, limit }) =>
+    Payment.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).exec(),
+  countPayments: (filter) => Payment.countDocuments(filter).exec(),
+};
+
+export const getMyPaymentsWithDeps = async (
   customerId: string,
   query: ListMyPaymentsQuery,
+  deps: Partial<GetMyPaymentsDeps> = {},
 ) => {
+  const resolved: GetMyPaymentsDeps = {
+    ...defaultGetMyPaymentsDeps,
+    ...deps,
+  };
   const customerObjectId = parseObjectId(customerId, 'customer ID');
   const filter: Record<string, unknown> = { customerId: customerObjectId };
   if (query.status) {
@@ -644,11 +704,8 @@ export const getMyPayments = async (
   const skip = (query.page - 1) * query.limit;
 
   const [docs, total] = await Promise.all([
-    Payment.find(filter)
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(query.limit),
-    Payment.countDocuments(filter),
+    resolved.findPayments({ filter, skip, limit: query.limit }),
+    resolved.countPayments(filter),
   ]);
 
   return {
@@ -662,12 +719,39 @@ export const getMyPayments = async (
   };
 };
 
-export const getMyPaymentByTransactionId = async (
+export const getMyPayments = async (
+  customerId: string,
+  query: ListMyPaymentsQuery,
+) => getMyPaymentsWithDeps(customerId, query);
+
+export interface GetMyPaymentByTransactionIdDeps {
+  findPaymentByTransactionId: (
+    transactionId: string,
+  ) => Promise<IPayment | null>;
+}
+
+const defaultGetMyPaymentByTransactionIdDeps: GetMyPaymentByTransactionIdDeps = {
+  findPaymentByTransactionId: (transactionId) =>
+    Payment.findOne({ transactionId }).exec(),
+};
+
+export const getMyPaymentByTransactionIdWithDeps = async (
   customerId: string,
   transactionId: string,
+  deps: Partial<GetMyPaymentByTransactionIdDeps> = {},
 ): Promise<SafePaymentDTO> => {
+  const resolved: GetMyPaymentByTransactionIdDeps = {
+    ...defaultGetMyPaymentByTransactionIdDeps,
+    ...deps,
+  };
   const customerObjectId = parseObjectId(customerId, 'customer ID');
-  const payment = await Payment.findOne({ transactionId });
+  const normalizedTranId = transactionId.trim();
+  if (!normalizedTranId) {
+    throw new AppError(400, 'Transaction ID is required');
+  }
+
+  const payment =
+    await resolved.findPaymentByTransactionId(normalizedTranId);
 
   if (!payment) {
     throw new AppError(404, 'Payment transaction not found');
@@ -682,3 +766,9 @@ export const getMyPaymentByTransactionId = async (
 
   return toDTO(payment);
 };
+
+export const getMyPaymentByTransactionId = async (
+  customerId: string,
+  transactionId: string,
+): Promise<SafePaymentDTO> =>
+  getMyPaymentByTransactionIdWithDeps(customerId, transactionId);
