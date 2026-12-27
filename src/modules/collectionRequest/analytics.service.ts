@@ -53,8 +53,11 @@ export interface AdminAnalyticsDTO {
 
 export interface CustomerAnalyticsDTO {
   totalRequests: number;
+  pendingRequests: number;
+  scheduledPickups: number;
   completedRequests: number;
   pendingPaymentCount: number;
+  totalAmountPaid: number;
   totalCollectedWeight: number;
   requestsByStatus: Array<{ status: string; count: number }>;
 }
@@ -408,21 +411,40 @@ export const getAdminAnalytics = async (
   };
 };
 
-export const getCustomerAnalytics = async (
-  customerId: string,
-): Promise<CustomerAnalyticsDTO> => {
-  if (!mongoose.Types.ObjectId.isValid(customerId)) {
-    throw new AppError(400, 'Invalid customer ID');
-  }
-  const customerObjectId = new mongoose.Types.ObjectId(customerId);
+export interface GetCustomerAnalyticsDeps {
+  aggregateRequestStatuses: (
+    customerObjectId: mongoose.Types.ObjectId,
+  ) => Promise<Array<{ _id: string; count: number }>>;
+  aggregateCollectedWeight: (
+    customerObjectId: mongoose.Types.ObjectId,
+  ) => Promise<number>;
+  countPendingPayments: (
+    customerObjectId: mongoose.Types.ObjectId,
+  ) => Promise<number>;
+  aggregatePaidAmount: (
+    customerObjectId: mongoose.Types.ObjectId,
+  ) => Promise<number>;
+}
 
-  const [statusAgg, weightAgg, pendingPaymentCount] = await Promise.all([
+const defaultGetCustomerAnalyticsDeps: GetCustomerAnalyticsDeps = {
+  aggregateRequestStatuses: (customerObjectId) =>
     CollectionRequest.aggregate<{ _id: string; count: number }>([
       { $match: { customerId: customerObjectId } },
       { $group: { _id: '$requestStatus', count: { $sum: 1 } } },
     ]),
-    CollectionRequest.aggregate<{ _id: null; totalCollectedWeight: number }>([
-      { $match: { customerId: customerObjectId } },
+  aggregateCollectedWeight: async (customerObjectId) => {
+    const agg = await CollectionRequest.aggregate<{
+      _id: null;
+      totalCollectedWeight: number;
+    }>([
+      {
+        $match: {
+          customerId: customerObjectId,
+          requestStatus: {
+            $in: ['COLLECTED', 'AWAITING_PAYMENT', 'PAID', 'COMPLETED'],
+          },
+        },
+      },
       {
         $group: {
           _id: null,
@@ -431,27 +453,74 @@ export const getCustomerAnalytics = async (
           },
         },
       },
-    ]),
+    ]);
+    return agg[0]?.totalCollectedWeight ?? 0;
+  },
+  countPendingPayments: (customerObjectId) =>
     CollectionRequest.countDocuments({
       customerId: customerObjectId,
       requestStatus: 'AWAITING_PAYMENT',
       paymentStatus: { $in: ['UNPAID', 'FAILED'] },
     }),
+  aggregatePaidAmount: async (customerObjectId) => {
+    const agg = await Payment.aggregate<{
+      _id: null;
+      totalAmountPaid: number;
+    }>([
+      { $match: { customerId: customerObjectId, status: 'PAID' } },
+      { $group: { _id: null, totalAmountPaid: { $sum: '$amount' } } },
+    ]);
+    return agg[0]?.totalAmountPaid ?? 0;
+  },
+};
+
+export const getCustomerAnalyticsWithDeps = async (
+  customerId: string,
+  deps: Partial<GetCustomerAnalyticsDeps> = {},
+): Promise<CustomerAnalyticsDTO> => {
+  if (!mongoose.Types.ObjectId.isValid(customerId)) {
+    throw new AppError(400, 'Invalid customer ID');
+  }
+
+  const resolved: GetCustomerAnalyticsDeps = {
+    ...defaultGetCustomerAnalyticsDeps,
+    ...deps,
+  };
+  const customerObjectId = new mongoose.Types.ObjectId(customerId);
+
+  const [
+    statusAgg,
+    rawCollectedWeight,
+    pendingPaymentCount,
+    rawAmountPaid,
+  ] = await Promise.all([
+    resolved.aggregateRequestStatuses(customerObjectId),
+    resolved.aggregateCollectedWeight(customerObjectId),
+    resolved.countPendingPayments(customerObjectId),
+    resolved.aggregatePaidAmount(customerObjectId),
   ]);
 
   const statusMap = new Map(statusAgg.map((s) => [s._id, s.count]));
   const totalRequests = statusAgg.reduce((sum, s) => sum + s.count, 0);
+  const pendingRequests =
+    (statusMap.get('REQUESTED') ?? 0) + (statusMap.get('APPROVED') ?? 0);
+  const scheduledPickups = statusMap.get('SCHEDULED') ?? 0;
 
   return {
     totalRequests,
+    pendingRequests,
+    scheduledPickups,
     completedRequests: statusMap.get('COMPLETED') ?? 0,
     pendingPaymentCount,
-    totalCollectedWeight: roundWeight(
-      weightAgg[0]?.totalCollectedWeight ?? 0,
-    ),
+    totalAmountPaid: roundWeight(rawAmountPaid),
+    totalCollectedWeight: roundWeight(rawCollectedWeight),
     requestsByStatus: REQUEST_STATUSES.map((status) => ({
       status,
       count: statusMap.get(status) ?? 0,
     })),
   };
 };
+
+export const getCustomerAnalytics = async (
+  customerId: string,
+): Promise<CustomerAnalyticsDTO> => getCustomerAnalyticsWithDeps(customerId);
