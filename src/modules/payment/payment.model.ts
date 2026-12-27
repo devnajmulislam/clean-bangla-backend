@@ -25,6 +25,7 @@ export interface IPayment extends Document {
   cardType: string | null;
   gatewayStatus: string | null;
   gatewayResponse: Record<string, unknown> | null;
+  isDemo?: boolean;
   paidAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
@@ -82,6 +83,7 @@ const paymentSchema = new Schema<IPayment>(
     cardType: { type: String, default: null },
     gatewayStatus: { type: String, default: null },
     gatewayResponse: { type: Schema.Types.Mixed, default: null },
+    isDemo: { type: Boolean, default: false },
     paidAt: { type: Date, default: null },
   },
   {

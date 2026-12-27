@@ -52,6 +52,7 @@ export interface ICollectionRequest extends Document {
   estimatedTotalFee: number;
   idempotencyKey?: string | null;
   submissionFingerprint?: string | null;
+  isDemo?: boolean;
   actualTotalWeight: number | null;
   finalTotalFee: number | null;
   collectionProofImage: string | null;
@@ -151,6 +152,7 @@ const collectionRequestSchema = new Schema<ICollectionRequest>(
     estimatedTotalFee: { type: Number, required: true, min: 0 },
     idempotencyKey: { type: String, default: null },
     submissionFingerprint: { type: String, default: null },
+    isDemo: { type: Boolean, default: false },
     actualTotalWeight: { type: Number, default: null },
     finalTotalFee: { type: Number, default: null },
     collectionProofImage: { type: String, default: null },

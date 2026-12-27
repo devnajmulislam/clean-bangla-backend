@@ -7,6 +7,7 @@ import { CollectionRequest } from './collectionRequest.model.js';
 export interface AdminAnalyticsQuery {
   startDate?: string;
   endDate?: string;
+  isDemoOnly?: boolean;
 }
 
 export interface AdminAnalyticsDTO {
@@ -90,11 +91,14 @@ export const getAdminAnalytics = async (
   query: AdminAnalyticsQuery,
 ): Promise<AdminAnalyticsDTO> => {
   const dateRange = buildDateFilter(query.startDate, query.endDate);
-  const requestMatch: Record<string, unknown> = dateRange
-    ? { createdAt: dateRange }
-    : {};
+  const demoFilter = query.isDemoOnly ? { isDemo: true } : {};
+  const requestMatch: Record<string, unknown> = {
+    ...demoFilter,
+    ...(dateRange ? { createdAt: dateRange } : {}),
+  };
   const paymentMatch: Record<string, unknown> = {
     status: 'PAID',
+    ...demoFilter,
     ...(dateRange ? { createdAt: dateRange } : {}),
   };
 
@@ -189,8 +193,12 @@ export const getAdminAnalytics = async (
       if (!db) return { totalCustomers: 0, activeOperators: 0 };
       const usersCol = db.collection('users');
       const [totalCustomers, activeOperators] = await Promise.all([
-        usersCol.countDocuments({ role: 'CUSTOMER' }),
-        usersCol.countDocuments({ role: 'OPERATOR', isActive: true }),
+        usersCol.countDocuments({ role: 'CUSTOMER', ...demoFilter }),
+        usersCol.countDocuments({
+          role: 'OPERATOR',
+          isActive: true,
+          ...demoFilter,
+        }),
       ]);
       return { totalCustomers, activeOperators };
     })(),

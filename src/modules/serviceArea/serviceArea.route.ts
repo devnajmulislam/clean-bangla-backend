@@ -1,5 +1,9 @@
 import { Router } from 'express';
-import { authenticate, authorize } from '../../middlewares/auth.js';
+import {
+  authenticate,
+  authorize,
+  rejectDemoMutations,
+} from '../../middlewares/auth.js';
 import * as serviceAreaController from './serviceArea.controller.js';
 
 const serviceAreaRouter = Router();
@@ -13,6 +17,7 @@ serviceAreaRouter.post(
   '/',
   authenticate,
   authorize('ADMIN'),
+  rejectDemoMutations,
   serviceAreaController.createArea,
 );
 serviceAreaRouter.get(
@@ -31,18 +36,21 @@ serviceAreaRouter.patch(
   '/:id',
   authenticate,
   authorize('ADMIN'),
+  rejectDemoMutations,
   serviceAreaController.updateArea,
 );
 serviceAreaRouter.patch(
   '/:id/status',
   authenticate,
   authorize('ADMIN'),
+  rejectDemoMutations,
   serviceAreaController.updateAreaStatus,
 );
 serviceAreaRouter.delete(
   '/:id',
   authenticate,
   authorize('ADMIN'),
+  rejectDemoMutations,
   serviceAreaController.deleteArea,
 );
 

@@ -49,7 +49,9 @@ export const listOperators = catchAsync(
       );
     }
 
-    const result = await operatorService.listOperators(parsed.data);
+    const result = await operatorService.listOperators(parsed.data, {
+      isDemoOnly: req.user?.isDemo === true,
+    });
 
     sendResponse(res, {
       statusCode: 200,
@@ -63,7 +65,9 @@ export const listOperators = catchAsync(
 
 export const getOperatorById = catchAsync(
   async (req: Request, res: Response) => {
-    const operator = await operatorService.getOperatorById(getParamId(req));
+    const operator = await operatorService.getOperatorById(getParamId(req), {
+      isDemoOnly: req.user?.isDemo === true,
+    });
 
     sendResponse(res, {
       statusCode: 200,
@@ -76,7 +80,9 @@ export const getOperatorById = catchAsync(
 
 export const getOperatorDetails = catchAsync(
   async (req: Request, res: Response) => {
-    const details = await operatorService.getOperatorDetails(getParamId(req));
+    const details = await operatorService.getOperatorDetails(getParamId(req), {
+      isDemoOnly: req.user?.isDemo === true,
+    });
 
     sendResponse(res, {
       statusCode: 200,

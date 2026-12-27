@@ -10,6 +10,7 @@
     "start": "node dist/server.js",
     "type-check": "tsc --noEmit",
     "seed:admin": "tsx src/scripts/seedAdmin.ts",
+    "seed:demo": "tsx src/scripts/seedDemoAccounts.ts",
     "migrate:payment-index": "tsx src/scripts/migratePaymentIndex.ts"
   },
   "keywords": [],

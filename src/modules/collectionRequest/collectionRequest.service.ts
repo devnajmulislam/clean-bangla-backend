@@ -254,6 +254,7 @@ export type AcquireSubmissionLockResult =
 
 export interface CreateCollectionRequestOptions {
   idempotencyKey?: string;
+  isDemo?: boolean;
 }
 
 export interface CreateCollectionRequestDeps {
@@ -669,6 +670,7 @@ export const createCollectionRequestWithDeps = async (
       estimatedTotalFee,
       idempotencyKey: normalizedIdempotencyKey ?? null,
       submissionFingerprint,
+      isDemo: options.isDemo === true,
       requestStatus: 'REQUESTED' as const,
       paymentStatus: 'UNPAID' as const,
     };

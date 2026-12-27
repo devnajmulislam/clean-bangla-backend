@@ -30,7 +30,10 @@ export const getAdminAnalytics = catchAsync(
       );
     }
 
-    const analytics = await analyticsService.getAdminAnalytics(parsed.data);
+    const analytics = await analyticsService.getAdminAnalytics({
+      ...parsed.data,
+      isDemoOnly: req.user?.isDemo === true,
+    });
 
     sendResponse(res, {
       statusCode: 200,
@@ -53,6 +56,7 @@ export const listAdminRequests = catchAsync(
 
     const result = await adminCollectionRequestService.listAdminRequests(
       parsed.data,
+      { isDemoOnly: req.user?.isDemo === true },
     );
 
     res.status(200).json({
@@ -69,6 +73,7 @@ export const getAdminRequestById = catchAsync(
   async (req: Request, res: Response) => {
     const details = await adminCollectionRequestService.getAdminRequestById(
       getParamId(req),
+      { isDemoOnly: req.user?.isDemo === true },
     );
 
     sendResponse(res, {
@@ -98,6 +103,7 @@ export const approveRequest = catchAsync(
       req.user.id,
       getParamId(req),
       parsed.data.note,
+      { isDemoOnly: req.user.isDemo === true },
     );
 
     sendResponse(res, {
@@ -126,6 +132,7 @@ export const rejectRequest = catchAsync(async (req: Request, res: Response) => {
     req.user.id,
     getParamId(req),
     parsed.data.rejectionReason,
+    { isDemoOnly: req.user.isDemo === true },
   );
 
   sendResponse(res, {
@@ -154,6 +161,7 @@ export const assignOperator = catchAsync(
       req.user.id,
       getParamId(req),
       parsed.data.operatorId,
+      { isDemoOnly: req.user.isDemo === true },
     );
 
     sendResponse(res, {
@@ -183,6 +191,7 @@ export const reassignOperator = catchAsync(
       req.user.id,
       getParamId(req),
       parsed.data.operatorId,
+      { isDemoOnly: req.user.isDemo === true },
     );
 
     sendResponse(res, {

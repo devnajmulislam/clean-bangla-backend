@@ -120,13 +120,30 @@ async function fetchUserSummaries(
   return map;
 }
 
-async function verifyActiveOperator(operatorId: string) {
+export interface AdminScopeOptions {
+  isDemoOnly?: boolean;
+}
+
+async function verifyActiveOperator(
+  operatorId: string,
+  options: AdminScopeOptions = {},
+) {
   const operatorObjectId = parseObjectId(operatorId, 'operator ID');
   const opDoc = await getDb()
     .collection('users')
     .findOne(
       { _id: operatorObjectId },
-      { projection: { _id: 1, name: 1, email: 1, phone: 1, role: 1, isActive: 1 } },
+      {
+        projection: {
+          _id: 1,
+          name: 1,
+          email: 1,
+          phone: 1,
+          role: 1,
+          isActive: 1,
+          isDemo: 1,
+        },
+      },
     );
 
   if (!opDoc) {
@@ -140,6 +157,12 @@ async function verifyActiveOperator(operatorId: string) {
   }
   if (opDoc.isActive === false) {
     throw new AppError(400, 'Cannot assign an inactive operator');
+  }
+  if (options.isDemoOnly && opDoc.isDemo !== true) {
+    throw new AppError(
+      403,
+      'Demo accounts can only assign dedicated demo operators',
+    );
   }
 
   return {
@@ -207,8 +230,14 @@ function toAdminDTO(
   };
 }
 
-export const listAdminRequests = async (query: ListAdminRequestsQuery) => {
-  const filter: Record<string, unknown> = {};
+export const listAdminRequests = async (
+  query: ListAdminRequestsQuery,
+  options: AdminScopeOptions = {},
+) => {
+  const scopeFilter: Record<string, unknown> = options.isDemoOnly
+    ? { isDemo: true }
+    : {};
+  const filter: Record<string, unknown> = { ...scopeFilter };
 
   if (query.requestStatus) filter.requestStatus = query.requestStatus;
   if (query.paymentStatus) filter.paymentStatus = query.paymentStatus;
@@ -244,10 +273,19 @@ export const listAdminRequests = async (query: ListAdminRequestsQuery) => {
         .skip(skip)
         .limit(query.limit),
       CollectionRequest.countDocuments(filter),
-      CollectionRequest.countDocuments({}),
-      CollectionRequest.countDocuments({ requestStatus: 'REQUESTED' }),
-      CollectionRequest.countDocuments({ requestStatus: 'APPROVED' }),
-      CollectionRequest.countDocuments({ requestStatus: 'COMPLETED' }),
+      CollectionRequest.countDocuments(scopeFilter),
+      CollectionRequest.countDocuments({
+        ...scopeFilter,
+        requestStatus: 'REQUESTED',
+      }),
+      CollectionRequest.countDocuments({
+        ...scopeFilter,
+        requestStatus: 'APPROVED',
+      }),
+      CollectionRequest.countDocuments({
+        ...scopeFilter,
+        requestStatus: 'COMPLETED',
+      }),
     ]);
 
   const userIds: mongoose.Types.ObjectId[] = [];
@@ -276,11 +314,18 @@ export const listAdminRequests = async (query: ListAdminRequestsQuery) => {
 
 export const getAdminRequestById = async (
   requestId: string,
+  options: AdminScopeOptions = {},
 ): Promise<AdminCollectionRequestDetailsDTO> => {
   const objectId = parseObjectId(requestId, 'request ID');
   const doc = await CollectionRequest.findById(objectId);
   if (!doc) {
     throw new AppError(404, 'Collection request not found');
+  }
+  if (options.isDemoOnly && doc.isDemo !== true) {
+    throw new AppError(
+      403,
+      'Demo accounts can only view dedicated demo collection requests',
+    );
   }
 
   const userIds = [doc.customerId];
@@ -300,12 +345,17 @@ export const approveRequest = async (
   adminId: string,
   requestId: string,
   note?: string,
+  options: AdminScopeOptions = {},
 ): Promise<AdminCollectionRequestDetailsDTO> => {
   const adminObjectId = parseObjectId(adminId, 'admin ID');
   const requestObjectId = parseObjectId(requestId, 'request ID');
 
   const updated = await CollectionRequest.findOneAndUpdate(
-    { _id: requestObjectId, requestStatus: 'REQUESTED' },
+    {
+      _id: requestObjectId,
+      requestStatus: 'REQUESTED',
+      ...(options.isDemoOnly ? { isDemo: true } : {}),
+    },
     { $set: { requestStatus: 'APPROVED' } },
     { new: true },
   );
@@ -313,9 +363,16 @@ export const approveRequest = async (
   if (!updated) {
     const exists = await CollectionRequest.findById(requestObjectId, {
       requestStatus: 1,
+      isDemo: 1,
     });
     if (!exists) {
       throw new AppError(404, 'Collection request not found');
+    }
+    if (options.isDemoOnly && exists.isDemo !== true) {
+      throw new AppError(
+        403,
+        'Demo accounts can only manage dedicated demo collection requests',
+      );
     }
     throw new AppError(
       400,
@@ -339,19 +396,24 @@ export const approveRequest = async (
     relatedRequestId: updated._id as mongoose.Types.ObjectId,
   });
 
-  return getAdminRequestById(String(updated._id));
+  return getAdminRequestById(String(updated._id), options);
 };
 
 export const rejectRequest = async (
   adminId: string,
   requestId: string,
   rejectionReason: string,
+  options: AdminScopeOptions = {},
 ): Promise<AdminCollectionRequestDetailsDTO> => {
   const adminObjectId = parseObjectId(adminId, 'admin ID');
   const requestObjectId = parseObjectId(requestId, 'request ID');
 
   const updated = await CollectionRequest.findOneAndUpdate(
-    { _id: requestObjectId, requestStatus: 'REQUESTED' },
+    {
+      _id: requestObjectId,
+      requestStatus: 'REQUESTED',
+      ...(options.isDemoOnly ? { isDemo: true } : {}),
+    },
     { $set: { requestStatus: 'REJECTED', rejectionReason } },
     { new: true },
   );
@@ -359,9 +421,16 @@ export const rejectRequest = async (
   if (!updated) {
     const exists = await CollectionRequest.findById(requestObjectId, {
       requestStatus: 1,
+      isDemo: 1,
     });
     if (!exists) {
       throw new AppError(404, 'Collection request not found');
+    }
+    if (options.isDemoOnly && exists.isDemo !== true) {
+      throw new AppError(
+        403,
+        'Demo accounts can only manage dedicated demo collection requests',
+      );
     }
     throw new AppError(
       400,
@@ -385,21 +454,26 @@ export const rejectRequest = async (
     relatedRequestId: updated._id as mongoose.Types.ObjectId,
   });
 
-  return getAdminRequestById(String(updated._id));
+  return getAdminRequestById(String(updated._id), options);
 };
 
 export const assignOperator = async (
   adminId: string,
   requestId: string,
   operatorId: string,
+  options: AdminScopeOptions = {},
 ): Promise<AdminCollectionRequestDetailsDTO> => {
   const adminObjectId = parseObjectId(adminId, 'admin ID');
   const requestObjectId = parseObjectId(requestId, 'request ID');
 
-  const operator = await verifyActiveOperator(operatorId);
+  const operator = await verifyActiveOperator(operatorId, options);
 
   const updated = await CollectionRequest.findOneAndUpdate(
-    { _id: requestObjectId, requestStatus: 'APPROVED' },
+    {
+      _id: requestObjectId,
+      requestStatus: 'APPROVED',
+      ...(options.isDemoOnly ? { isDemo: true } : {}),
+    },
     { $set: { assignedOperatorId: operator.objectId } },
     { new: true },
   );
@@ -407,9 +481,16 @@ export const assignOperator = async (
   if (!updated) {
     const exists = await CollectionRequest.findById(requestObjectId, {
       requestStatus: 1,
+      isDemo: 1,
     });
     if (!exists) {
       throw new AppError(404, 'Collection request not found');
+    }
+    if (options.isDemoOnly && exists.isDemo !== true) {
+      throw new AppError(
+        403,
+        'Demo accounts can only manage dedicated demo collection requests',
+      );
     }
     throw new AppError(
       400,
@@ -442,13 +523,14 @@ export const assignOperator = async (
     }),
   ]);
 
-  return getAdminRequestById(String(updated._id));
+  return getAdminRequestById(String(updated._id), options);
 };
 
 export const reassignOperator = async (
   adminId: string,
   requestId: string,
   operatorId: string,
+  options: AdminScopeOptions = {},
 ): Promise<AdminCollectionRequestDetailsDTO> => {
   const adminObjectId = parseObjectId(adminId, 'admin ID');
   const requestObjectId = parseObjectId(requestId, 'request ID');
@@ -456,6 +538,12 @@ export const reassignOperator = async (
   const existing = await CollectionRequest.findById(requestObjectId);
   if (!existing) {
     throw new AppError(404, 'Collection request not found');
+  }
+  if (options.isDemoOnly && existing.isDemo !== true) {
+    throw new AppError(
+      403,
+      'Demo accounts can only manage dedicated demo collection requests',
+    );
   }
 
   if (!existing.assignedOperatorId) {
@@ -472,7 +560,7 @@ export const reassignOperator = async (
     );
   }
 
-  const newOperator = await verifyActiveOperator(operatorId);
+  const newOperator = await verifyActiveOperator(operatorId, options);
   const previousOperatorId = existing.assignedOperatorId;
 
   if (String(previousOperatorId) === String(newOperator.objectId)) {
@@ -514,5 +602,5 @@ export const reassignOperator = async (
     }),
   ]);
 
-  return getAdminRequestById(String(existing._id));
+  return getAdminRequestById(String(existing._id), options);
 };

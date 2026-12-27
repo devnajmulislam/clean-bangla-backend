@@ -13,6 +13,7 @@ export interface AuthenticatedUser {
   name?: string;
   role: UserRole;
   isActive: boolean;
+  isDemo: boolean;
 }
 
 declare global {
@@ -88,7 +89,14 @@ export const authenticate = async (
       : { _id: userId as unknown as mongoose.Types.ObjectId };
 
     const userDoc = await db.collection('users').findOne(idFilter, {
-      projection: { _id: 1, email: 1, name: 1, role: 1, isActive: 1 },
+      projection: {
+        _id: 1,
+        email: 1,
+        name: 1,
+        role: 1,
+        isActive: 1,
+        isDemo: 1,
+      },
     });
 
     if (!userDoc) {
@@ -117,6 +125,7 @@ export const authenticate = async (
       ...(typeof userDoc.name === 'string' ? { name: userDoc.name } : {}),
       role: userDoc.role,
       isActive: userDoc.isActive !== false,
+      isDemo: userDoc.isDemo === true,
     };
 
     next();
@@ -150,4 +159,26 @@ export const authorize = (...allowedRoles: UserRole[]) => {
 
     next();
   };
+};
+
+/**
+ * Prevents public demo accounts from modifying shared platform catalogs
+ * (waste categories, service areas) or real user/operator accounts.
+ */
+export const rejectDemoMutations = (
+  req: Request,
+  _res: Response,
+  next: NextFunction,
+): void => {
+  if (req.user?.isDemo) {
+    next(
+      new AppError(
+        403,
+        'Demo accounts have restricted permissions and cannot modify or delete platform configuration or user accounts',
+      ),
+    );
+    return;
+  }
+
+  next();
 };

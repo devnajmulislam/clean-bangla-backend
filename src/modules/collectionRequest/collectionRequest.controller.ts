@@ -78,7 +78,7 @@ export const createCollectionRequest = catchAsync(
     const created = await collectionRequestService.createCollectionRequest(
       req.user.id,
       parsed.data,
-      { idempotencyKey },
+      { idempotencyKey, isDemo: req.user.isDemo === true },
     );
 
     sendResponse(res, {

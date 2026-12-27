@@ -125,13 +125,23 @@ export const createOperator = async (
   };
 };
 
-export const listOperators = async (query: Partial<ListOperatorsQuery> = {}) => {
+export interface OperatorScopeOptions {
+  isDemoOnly?: boolean;
+}
+
+export const listOperators = async (
+  query: Partial<ListOperatorsQuery> = {},
+  options: OperatorScopeOptions = {},
+) => {
   const db = getDb();
   const page = query.page ?? 1;
   const limit = query.limit ?? 20;
   const sortDir = query.sortOrder === 'asc' ? 1 : -1;
 
-  const filter: Record<string, unknown> = { role: 'OPERATOR' };
+  const filter: Record<string, unknown> = {
+    role: 'OPERATOR',
+    ...(options.isDemoOnly ? { isDemo: true } : {}),
+  };
   if (typeof query.isActive === 'boolean') {
     filter.isActive = query.isActive;
   }
@@ -163,7 +173,10 @@ export const listOperators = async (query: Partial<ListOperatorsQuery> = {}) => 
   };
 };
 
-export const getOperatorById = async (id: string): Promise<SafeOperator> => {
+export const getOperatorById = async (
+  id: string,
+  options: OperatorScopeOptions = {},
+): Promise<SafeOperator> => {
   const db = getDb();
   const objectId = parseObjectId(id);
 
@@ -171,11 +184,18 @@ export const getOperatorById = async (id: string): Promise<SafeOperator> => {
     .collection('users')
     .findOne(
       { _id: objectId, role: 'OPERATOR' },
-      { projection: SAFE_OPERATOR_PROJECTION },
+      { projection: { ...SAFE_OPERATOR_PROJECTION, isDemo: 1 } },
     );
 
   if (!doc) {
     throw new AppError(404, 'Operator not found');
+  }
+
+  if (options.isDemoOnly && doc.isDemo !== true) {
+    throw new AppError(
+      403,
+      'Demo accounts can only view dedicated demo operators',
+    );
   }
 
   return formatOperator(doc);
@@ -206,17 +226,19 @@ export interface OperatorDetailsResult {
 
 export const getOperatorDetails = async (
   id: string,
+  options: OperatorScopeOptions = {},
 ): Promise<OperatorDetailsResult> => {
-  const operator = await getOperatorById(id);
+  const operator = await getOperatorById(id, options);
   const operatorObjectId = parseObjectId(id);
+  const demoMatch = options.isDemoOnly ? { isDemo: true } : {};
 
   const [statusAgg, weightAgg, assignedDocs] = await Promise.all([
     CollectionRequest.aggregate<{ _id: string; count: number }>([
-      { $match: { assignedOperatorId: operatorObjectId } },
+      { $match: { assignedOperatorId: operatorObjectId, ...demoMatch } },
       { $group: { _id: '$requestStatus', count: { $sum: 1 } } },
     ]),
     CollectionRequest.aggregate<{ _id: null; collectedWeight: number }>([
-      { $match: { assignedOperatorId: operatorObjectId } },
+      { $match: { assignedOperatorId: operatorObjectId, ...demoMatch } },
       {
         $group: {
           _id: null,
@@ -224,7 +246,10 @@ export const getOperatorDetails = async (
         },
       },
     ]),
-    CollectionRequest.find({ assignedOperatorId: operatorObjectId })
+    CollectionRequest.find({
+      assignedOperatorId: operatorObjectId,
+      ...demoMatch,
+    })
       .sort({ createdAt: -1 })
       .limit(20)
       .lean(),

@@ -287,6 +287,7 @@ export interface InitiatePaymentDeps {
     requestNumber: string;
     customerObjectId: mongoose.Types.ObjectId;
     amount: number;
+    isDemo?: boolean;
   }) => Promise<IPayment>;
   saveSessionKey: (paymentDoc: IPayment, sessionKey: string) => Promise<void>;
   markPaymentInitFailed: (paymentId: mongoose.Types.ObjectId) => Promise<void>;
@@ -339,6 +340,7 @@ const defaultInitiatePaymentDeps: InitiatePaymentDeps = {
     requestNumber,
     customerObjectId,
     amount,
+    isDemo,
   }) =>
     Payment.create({
       transactionId,
@@ -349,6 +351,7 @@ const defaultInitiatePaymentDeps: InitiatePaymentDeps = {
       currency: 'BDT',
       status: 'PENDING',
       gateway: 'SSLCOMMERZ',
+      isDemo: isDemo === true,
     }),
   saveSessionKey: async (paymentDoc, sessionKey) => {
     paymentDoc.sessionKey = sessionKey;
@@ -476,6 +479,7 @@ export const initiatePaymentWithDeps = async (
       requestNumber: requestDoc.requestNumber,
       customerObjectId,
       amount: payableAmount,
+      isDemo: requestDoc.isDemo === true,
     });
 
     const callbackBase = `${resolved.backendUrl}/api/v1/payments/sslcommerz`;
