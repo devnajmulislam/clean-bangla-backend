@@ -8,29 +8,45 @@ const objectIdString = z
   .trim()
   .refine((val) => mongoose.Types.ObjectId.isValid(val), 'Invalid ID format');
 
-export const listAdminRequestsQuerySchema = z.object({
-  search: z.string().trim().optional(),
-  requestStatus: z.enum(REQUEST_STATUSES).optional(),
-  paymentStatus: z.enum(PAYMENT_STATUSES).optional(),
-  customerId: objectIdString.optional(),
-  assignedOperatorId: objectIdString.optional(),
-  startDate: z
+const createOptionalDateField = (fieldName: 'startDate' | 'endDate') =>
+  z
     .string()
     .trim()
-    .refine((v) => !Number.isNaN(Date.parse(v)), 'Invalid startDate')
-    .optional(),
-  endDate: z
-    .string()
-    .trim()
-    .refine((v) => !Number.isNaN(Date.parse(v)), 'Invalid endDate')
-    .optional(),
-  page: z.coerce.number().int().min(1).default(1),
-  limit: z.coerce.number().int().min(1).max(100).default(10),
-  sortBy: z
-    .enum(['createdAt', 'preferredPickupDate', 'estimatedTotalFee'])
-    .default('createdAt'),
-  sortOrder: z.enum(['asc', 'desc']).default('desc'),
-});
+    .refine((v) => !Number.isNaN(Date.parse(v)), `Invalid ${fieldName}`)
+    .optional();
+
+const hasValidDateRange = (data: {
+  startDate?: string;
+  endDate?: string;
+}): boolean => {
+  if (!data.startDate || !data.endDate) {
+    return true;
+  }
+  return new Date(data.startDate) <= new Date(data.endDate);
+};
+
+const DATE_RANGE_ERROR = {
+  message: 'startDate cannot be later than endDate',
+  path: ['endDate'],
+};
+
+export const listAdminRequestsQuerySchema = z
+  .object({
+    search: z.string().trim().optional(),
+    requestStatus: z.enum(REQUEST_STATUSES).optional(),
+    paymentStatus: z.enum(PAYMENT_STATUSES).optional(),
+    customerId: objectIdString.optional(),
+    assignedOperatorId: objectIdString.optional(),
+    startDate: createOptionalDateField('startDate'),
+    endDate: createOptionalDateField('endDate'),
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(100).default(10),
+    sortBy: z
+      .enum(['createdAt', 'preferredPickupDate', 'estimatedTotalFee'])
+      .default('createdAt'),
+    sortOrder: z.enum(['asc', 'desc']).default('desc'),
+  })
+  .refine(hasValidDateRange, DATE_RANGE_ERROR);
 
 export const approveRequestSchema = z
   .object({
@@ -62,15 +78,9 @@ export type ListAdminRequestsQuery = z.infer<
   typeof listAdminRequestsQuerySchema
 >;
 
-export const adminAnalyticsQuerySchema = z.object({
-  startDate: z
-    .string()
-    .trim()
-    .refine((v) => !Number.isNaN(Date.parse(v)), 'Invalid startDate')
-    .optional(),
-  endDate: z
-    .string()
-    .trim()
-    .refine((v) => !Number.isNaN(Date.parse(v)), 'Invalid endDate')
-    .optional(),
-});
+export const adminAnalyticsQuerySchema = z
+  .object({
+    startDate: createOptionalDateField('startDate'),
+    endDate: createOptionalDateField('endDate'),
+  })
+  .refine(hasValidDateRange, DATE_RANGE_ERROR);
