@@ -4,10 +4,27 @@ import AppError from '../../errors/AppError.js';
 import catchAsync from '../../utils/catchAsync.js';
 import sendResponse from '../../utils/sendResponse.js';
 import * as paymentService from './payment.service.js';
+import { isValidTransactionId } from './sslcommerz.gateway.js';
 import {
   initiatePaymentSchema,
   listMyPaymentsQuerySchema,
 } from './payment.validation.js';
+
+function toResultQueryStatus(
+  status: string,
+): 'success' | 'cancelled' | 'failed' | 'pending' {
+  switch (status.toUpperCase()) {
+    case 'PAID':
+    case 'ALREADY_PAID':
+      return 'success';
+    case 'CANCELLED':
+      return 'cancelled';
+    case 'FAILED':
+      return 'failed';
+    default:
+      return 'pending';
+  }
+}
 
 function extractCallbackPayload(req: Request): Record<string, unknown> {
   const queryObj =
@@ -63,7 +80,7 @@ export const handleSslCommerzSuccess = catchAsync(
 
     const resultBase = `${env.FRONTEND_URL}/dashboard/payment/result`;
 
-    if (!tranId || !valId) {
+    if (!tranId || !isValidTransactionId(tranId) || !valId) {
       res.redirect(303, `${resultBase}?status=failed`);
       return;
     }
@@ -76,12 +93,12 @@ export const handleSslCommerzSuccess = catchAsync(
       );
       res.redirect(
         303,
-        `${resultBase}?status=success&tran_id=${encodeURIComponent(verified.transactionId)}&requestId=${encodeURIComponent(verified.requestId)}`,
+        `${resultBase}?status=${toResultQueryStatus(verified.status)}&tran_id=${encodeURIComponent(verified.transactionId)}&requestId=${encodeURIComponent(verified.requestId)}`,
       );
     } catch {
       res.redirect(
         303,
-        `${resultBase}?status=failed&tran_id=${encodeURIComponent(tranId)}`,
+        `${resultBase}?status=pending&tran_id=${encodeURIComponent(tranId)}`,
       );
     }
   },
@@ -93,18 +110,14 @@ export const handleSslCommerzFail = catchAsync(
     const tranId = getStringField(payload, 'tran_id');
     const resultBase = `${env.FRONTEND_URL}/dashboard/payment/result`;
 
-    if (!tranId) {
+    if (!tranId || !isValidTransactionId(tranId)) {
       res.redirect(303, `${resultBase}?status=failed`);
       return;
     }
 
     try {
-      const result = await paymentService.handlePaymentFailureOrCancel(
-        tranId,
-        'FAILED',
-        payload,
-      );
-      const targetStatus = result.status === 'PAID' ? 'success' : 'failed';
+      const result = await paymentService.handlePaymentFailureOrCancel(tranId);
+      const targetStatus = toResultQueryStatus(result.status);
       res.redirect(
         303,
         `${resultBase}?status=${targetStatus}&tran_id=${encodeURIComponent(result.transactionId)}&requestId=${encodeURIComponent(result.requestId)}`,
@@ -112,7 +125,7 @@ export const handleSslCommerzFail = catchAsync(
     } catch {
       res.redirect(
         303,
-        `${resultBase}?status=failed&tran_id=${encodeURIComponent(tranId)}`,
+        `${resultBase}?status=pending&tran_id=${encodeURIComponent(tranId)}`,
       );
     }
   },
@@ -124,18 +137,14 @@ export const handleSslCommerzCancel = catchAsync(
     const tranId = getStringField(payload, 'tran_id');
     const resultBase = `${env.FRONTEND_URL}/dashboard/payment/result`;
 
-    if (!tranId) {
+    if (!tranId || !isValidTransactionId(tranId)) {
       res.redirect(303, `${resultBase}?status=cancelled`);
       return;
     }
 
     try {
-      const result = await paymentService.handlePaymentFailureOrCancel(
-        tranId,
-        'CANCELLED',
-        payload,
-      );
-      const targetStatus = result.status === 'PAID' ? 'success' : 'cancelled';
+      const result = await paymentService.handlePaymentFailureOrCancel(tranId);
+      const targetStatus = toResultQueryStatus(result.status);
       res.redirect(
         303,
         `${resultBase}?status=${targetStatus}&tran_id=${encodeURIComponent(result.transactionId)}&requestId=${encodeURIComponent(result.requestId)}`,
@@ -143,7 +152,7 @@ export const handleSslCommerzCancel = catchAsync(
     } catch {
       res.redirect(
         303,
-        `${resultBase}?status=cancelled&tran_id=${encodeURIComponent(tranId)}`,
+        `${resultBase}?status=pending&tran_id=${encodeURIComponent(tranId)}`,
       );
     }
   },
@@ -160,13 +169,12 @@ export const handleSslCommerzIpn = catchAsync(
       throw new AppError(400, 'Missing tran_id in IPN payload');
     }
 
+    if (!isValidTransactionId(tranId)) {
+      throw new AppError(400, 'Invalid transaction ID');
+    }
+
     if (gatewayStatus === 'FAILED' || gatewayStatus === 'CANCELLED') {
-      const outcome = gatewayStatus === 'CANCELLED' ? 'CANCELLED' : 'FAILED';
-      const result = await paymentService.handlePaymentFailureOrCancel(
-        tranId,
-        outcome,
-        payload,
-      );
+      const result = await paymentService.handlePaymentFailureOrCancel(tranId);
       sendResponse(res, {
         statusCode: 200,
         success: true,

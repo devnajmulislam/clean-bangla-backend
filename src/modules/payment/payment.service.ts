@@ -8,12 +8,18 @@ import {
   recordStatusHistory,
   RequestStatusHistory,
 } from '../requestStatusHistory/requestStatusHistory.model.js';
-import { Payment, type IPayment } from './payment.model.js';
+import {
+  Payment,
+  type IPayment,
+  type PaymentRecordStatus,
+} from './payment.model.js';
 import type { ListMyPaymentsQuery } from './payment.validation.js';
 import {
   createSslCommerzSession,
+  queryTransactionByTranId,
   validateSslCommerzTransaction,
 } from './sslcommerz.client.js';
+import { isValidTransactionId } from './sslcommerz.gateway.js';
 
 const SSLCOMMERZ_MIN_BDT = 10;
 
@@ -60,6 +66,154 @@ function parseObjectId(id: string, label = 'ID'): mongoose.Types.ObjectId {
   return new mongoose.Types.ObjectId(id);
 }
 
+const ACTIVE_PAYMENT_STATUSES = ['INITIATED', 'PENDING'] as const;
+
+/** A pending payment is only reconciled with the gateway once it is this old. */
+const STALE_PENDING_MS = 30 * 60 * 1000;
+
+/**
+ * Grace period for a request lock / payment whose gateway session was never
+ * created (e.g. the server crashed between locking the request and creating
+ * the session). Such attempts cannot be paid, so they are safe to release.
+ */
+const ORPHAN_LOCK_MS = 2 * 60 * 1000;
+
+type GatewayVerdict = 'PAID' | 'FAILED' | 'CANCELLED' | 'UNKNOWN';
+
+const activeStatuses = (): PaymentRecordStatus[] => [
+  ...ACTIVE_PAYMENT_STATUSES,
+];
+
+/**
+ * Moves the request out of PENDING (to FAILED, which allows a retry) only when
+ * no other active payment attempt remains for it.
+ */
+async function releaseRequestPaymentLock(
+  requestId: mongoose.Types.ObjectId,
+): Promise<void> {
+  const stillActive = await Payment.exists({
+    requestId,
+    status: { $in: activeStatuses() },
+  });
+  if (stillActive) {
+    return;
+  }
+
+  await CollectionRequest.updateOne(
+    { _id: requestId, paymentStatus: 'PENDING' },
+    { $set: { paymentStatus: 'FAILED' } },
+  );
+}
+
+/**
+ * Asks the gateway (server to server) what really happened to a transaction.
+ *
+ * - A successful payment is only accepted after the Order Validation API
+ *   confirms it (verifyAndFinalizePayment).
+ * - FAILED / CANCELLED is recorded only when the gateway itself reports it.
+ * - Anything else (including gateway errors) returns UNKNOWN and leaves the
+ *   payment untouched.
+ */
+async function reconcilePaymentWithGateway(
+  payment: IPayment,
+): Promise<GatewayVerdict> {
+  const outcome = await queryTransactionByTranId(payment.transactionId);
+
+  if (outcome.kind === 'PAID_CANDIDATE') {
+    try {
+      await verifyAndFinalizePayment(payment.transactionId, outcome.valId, {
+        source: 'transaction-query',
+      });
+      return 'PAID';
+    } catch {
+      return 'UNKNOWN';
+    }
+  }
+
+  if (outcome.kind === 'TERMINAL') {
+    await Payment.updateOne(
+      { _id: payment._id, status: { $in: activeStatuses() } },
+      {
+        $set: {
+          status: outcome.status,
+          gatewayStatus: outcome.gatewayStatus,
+          gatewayResponse: {
+            verifiedBy: 'transaction-query',
+            gatewayStatus: outcome.gatewayStatus,
+          },
+        },
+      },
+    );
+    await releaseRequestPaymentLock(payment.requestId);
+    return outcome.status;
+  }
+
+  return 'UNKNOWN';
+}
+
+/**
+ * Called when a request is still PENDING from an earlier attempt.
+ * Never assumes failure because of age alone: a stale attempt is released only
+ * when the gateway confirms it is FAILED / CANCELLED / EXPIRED, or when no
+ * gateway session was ever created for it.
+ */
+async function settlePendingBeforeRetry(
+  requestId: mongoose.Types.ObjectId,
+): Promise<'PAID' | 'BLOCKED' | 'RELEASED'> {
+  const activePayments = await Payment.find({
+    requestId,
+    status: { $in: activeStatuses() },
+  });
+  const now = Date.now();
+
+  if (activePayments.length === 0) {
+    // Orphaned lock: request marked PENDING but no attempt exists.
+    const released = await CollectionRequest.updateOne(
+      {
+        _id: requestId,
+        paymentStatus: 'PENDING',
+        updatedAt: { $lt: new Date(now - ORPHAN_LOCK_MS) },
+      },
+      { $set: { paymentStatus: 'FAILED' } },
+    );
+    return released.modifiedCount > 0 ? 'RELEASED' : 'BLOCKED';
+  }
+
+  for (const payment of activePayments) {
+    const ageMs = now - payment.createdAt.getTime();
+
+    if (!payment.sessionKey) {
+      if (ageMs < ORPHAN_LOCK_MS) {
+        return 'BLOCKED';
+      }
+      await Payment.updateOne(
+        {
+          _id: payment._id,
+          sessionKey: null,
+          status: { $in: activeStatuses() },
+        },
+        { $set: { status: 'FAILED', gatewayStatus: 'SESSION_NEVER_CREATED' } },
+      );
+      continue;
+    }
+
+    if (ageMs < STALE_PENDING_MS) {
+      return 'BLOCKED';
+    }
+
+    const verdict = await reconcilePaymentWithGateway(payment);
+    if (verdict === 'PAID') {
+      return 'PAID';
+    }
+    if (verdict === 'UNKNOWN') {
+      return 'BLOCKED';
+    }
+  }
+
+  await releaseRequestPaymentLock(requestId);
+  return 'RELEASED';
+}
+
 export const initiatePayment = async (
   customerId: string,
   requestId: string,
@@ -90,19 +244,6 @@ export const initiatePayment = async (
     throw new AppError(400, 'This collection request has already been paid');
   }
 
-  if (requestDoc.paymentStatus === 'PENDING') {
-    const existingPending = await Payment.findOne({
-      requestId: requestObjectId,
-      status: 'PENDING',
-    });
-    if (existingPending) {
-      throw new AppError(
-        409,
-        'A payment attempt is already pending for this request',
-      );
-    }
-  }
-
   const payableAmount = requestDoc.finalTotalFee;
   if (payableAmount === null || payableAmount === undefined) {
     throw new AppError(
@@ -118,37 +259,85 @@ export const initiatePayment = async (
     );
   }
 
-  const db = mongoose.connection.db;
-  const customerDoc = db
-    ? await db
-        .collection('users')
-        .findOne(
-          { _id: customerObjectId },
-          { projection: { name: 1, email: 1, phone: 1 } },
-        )
-    : null;
+  if (requestDoc.paymentStatus === 'PENDING') {
+    const settled = await settlePendingBeforeRetry(requestObjectId);
+    if (settled === 'PAID') {
+      throw new AppError(400, 'This collection request has already been paid');
+    }
+    if (settled === 'BLOCKED') {
+      throw new AppError(
+        409,
+        'A payment attempt is already pending for this request. If you already paid, please wait for confirmation; otherwise try again shortly.',
+      );
+    }
+  }
 
-  const transactionId = `TXN-${Date.now()}-${randomUUID().slice(0, 8).toUpperCase()}`;
-
-  const paymentDoc = await Payment.create({
-    transactionId,
-    requestId: requestObjectId,
-    requestNumber: requestDoc.requestNumber,
-    customerId: customerObjectId,
-    amount: payableAmount,
-    currency: 'BDT',
-    status: 'PENDING',
-    gateway: 'SSLCOMMERZ',
-  });
-
-  await CollectionRequest.updateOne(
-    { _id: requestObjectId },
+  // Atomic lock: only one concurrent initiation can move the request to
+  // PENDING. The fee is part of the filter so the locked amount is the one
+  // that was validated above.
+  const lockedPrevious = await CollectionRequest.findOneAndUpdate(
+    {
+      _id: requestObjectId,
+      customerId: customerObjectId,
+      requestStatus: 'AWAITING_PAYMENT',
+      paymentStatus: { $in: ['UNPAID', 'FAILED'] },
+      finalTotalFee: payableAmount,
+    },
     { $set: { paymentStatus: 'PENDING' } },
+    { new: false },
   );
 
-  const callbackBase = `${env.BACKEND_URL}/api/v1/payments/sslcommerz`;
+  if (!lockedPrevious) {
+    const current = await CollectionRequest.findById(requestObjectId).select(
+      'paymentStatus requestStatus',
+    );
+    if (!current) {
+      throw new AppError(404, 'Collection request not found');
+    }
+    if (current.paymentStatus === 'PAID') {
+      throw new AppError(400, 'This collection request has already been paid');
+    }
+    if (current.paymentStatus === 'PENDING') {
+      throw new AppError(
+        409,
+        'A payment attempt is already pending for this request',
+      );
+    }
+    throw new AppError(
+      409,
+      'Payment cannot be initiated for this request right now. Please refresh and try again.',
+    );
+  }
+
+  const previousPaymentStatus = lockedPrevious.paymentStatus;
+  let paymentDoc: IPayment | null = null;
 
   try {
+    const db = mongoose.connection.db;
+    const customerDoc = db
+      ? await db
+          .collection('users')
+          .findOne(
+            { _id: customerObjectId },
+            { projection: { name: 1, email: 1, phone: 1 } },
+          )
+      : null;
+
+    const transactionId = `TXN-${Date.now()}-${randomUUID().slice(0, 8).toUpperCase()}`;
+
+    paymentDoc = await Payment.create({
+      transactionId,
+      requestId: requestObjectId,
+      requestNumber: requestDoc.requestNumber,
+      customerId: customerObjectId,
+      amount: payableAmount,
+      currency: 'BDT',
+      status: 'PENDING',
+      gateway: 'SSLCOMMERZ',
+    });
+
+    const callbackBase = `${env.BACKEND_URL}/api/v1/payments/sslcommerz`;
+
     const session = await createSslCommerzSession({
       tranId: transactionId,
       amount: payableAmount,
@@ -184,14 +373,19 @@ export const initiatePayment = async (
       currency: paymentDoc.currency,
     };
   } catch (err) {
-    paymentDoc.status = 'FAILED';
-    paymentDoc.gatewayStatus = 'SESSION_INIT_FAILED';
-    await paymentDoc.save();
+    if (paymentDoc) {
+      await Payment.updateOne(
+        { _id: paymentDoc._id, status: { $in: activeStatuses() } },
+        { $set: { status: 'FAILED', gatewayStatus: 'SESSION_INIT_FAILED' } },
+      ).catch(() => undefined);
+    }
 
+    // Roll the lock back: a payment record exists -> FAILED (retry allowed);
+    // nothing was created -> restore the previous status exactly.
     await CollectionRequest.updateOne(
       { _id: requestObjectId, paymentStatus: 'PENDING' },
-      { $set: { paymentStatus: 'FAILED' } },
-    );
+      { $set: { paymentStatus: paymentDoc ? 'FAILED' : previousPaymentStatus } },
+    ).catch(() => undefined);
 
     throw err;
   }
@@ -202,6 +396,10 @@ export const verifyAndFinalizePayment = async (
   valId: string,
   gatewayPayload: Record<string, unknown>,
 ): Promise<{ status: 'PAID' | 'ALREADY_PAID' | 'FAILED'; transactionId: string; requestId: string }> => {
+  if (!isValidTransactionId(tranId)) {
+    throw new AppError(400, 'Invalid transaction ID');
+  }
+
   const payment = await Payment.findOne({ transactionId: tranId });
   if (!payment) {
     throw new AppError(404, 'Payment transaction not found');
@@ -236,21 +434,23 @@ export const verifyAndFinalizePayment = async (
   const matchesCurrency = validatedCurrency === payment.currency;
 
   if (!isValidStatus || !matchesTranId || !matchesAmount || !matchesCurrency) {
-    await Payment.updateOne(
-      { _id: payment._id, status: { $in: ['INITIATED', 'PENDING'] } },
-      {
-        $set: {
-          status: 'FAILED',
-          valId,
-          gatewayStatus: `VALIDATION_MISMATCH:${validation.status}`,
-          gatewayResponse: { callback: gatewayPayload, validation },
+    // Only a gateway-confirmed record of THIS transaction whose amount or
+    // currency differs is recorded as a terminal mismatch. A bad/forged/foreign
+    // val_id (invalid status or different tran_id) must never change state.
+    if (isValidStatus && matchesTranId) {
+      await Payment.updateOne(
+        { _id: payment._id, status: { $in: ['INITIATED', 'PENDING'] } },
+        {
+          $set: {
+            status: 'FAILED',
+            valId,
+            gatewayStatus: `VALIDATION_MISMATCH:${validation.status}`,
+            gatewayResponse: { callback: gatewayPayload, validation },
+          },
         },
-      },
-    );
-    await CollectionRequest.updateOne(
-      { _id: payment.requestId, paymentStatus: 'PENDING' },
-      { $set: { paymentStatus: 'FAILED' } },
-    );
+      );
+      await releaseRequestPaymentLock(payment.requestId);
+    }
     throw new AppError(400, 'Payment validation failed or mismatched');
   }
 
@@ -396,47 +596,39 @@ export const verifyAndFinalizePayment = async (
 
 export const handlePaymentFailureOrCancel = async (
   tranId: string,
-  outcome: 'FAILED' | 'CANCELLED',
-  gatewayPayload: Record<string, unknown>,
 ): Promise<{ transactionId: string; requestId: string; status: string }> => {
+  if (!isValidTransactionId(tranId)) {
+    throw new AppError(400, 'Invalid transaction ID');
+  }
+
   const payment = await Payment.findOne({ transactionId: tranId });
   if (!payment) {
     throw new AppError(404, 'Payment transaction not found');
   }
 
-  // Never downgrade an already PAID payment
-  if (payment.status === 'PAID') {
-    return {
-      transactionId: payment.transactionId,
-      requestId: String(payment.requestId),
-      status: 'PAID',
-    };
-  }
-
-  await Payment.updateOne(
-    { _id: payment._id, status: { $in: ['INITIATED', 'PENDING'] } },
-    {
-      $set: {
-        status: outcome,
-        gatewayStatus: outcome,
-        gatewayResponse: gatewayPayload,
-      },
-    },
-  );
-
-  await CollectionRequest.updateOne(
-    {
-      _id: payment.requestId,
-      paymentStatus: { $ne: 'PAID' },
-    },
-    { $set: { paymentStatus: 'FAILED' } },
-  );
-
-  return {
+  const summarize = (status: string) => ({
     transactionId: payment.transactionId,
     requestId: String(payment.requestId),
-    status: outcome,
-  };
+    status,
+  });
+
+  // Never downgrade a PAID payment, and never rewrite an already settled one.
+  if (payment.status !== 'INITIATED' && payment.status !== 'PENDING') {
+    return summarize(payment.status);
+  }
+
+  // The unauthenticated fail/cancel/IPN callback is only a hint. State changes
+  // only after the gateway confirms the outcome server to server; if the
+  // gateway cannot confirm, the payment stays PENDING.
+  await reconcilePaymentWithGateway(payment);
+
+  const fresh = await Payment.findById(payment._id);
+  const settled = fresh?.status ?? payment.status;
+  return summarize(
+    settled === 'PAID' || settled === 'FAILED' || settled === 'CANCELLED'
+      ? settled
+      : 'PENDING',
+  );
 };
 
 export const getMyPayments = async (

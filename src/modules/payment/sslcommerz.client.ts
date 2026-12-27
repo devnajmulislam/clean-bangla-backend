@@ -1,5 +1,10 @@
 import { env } from '../../config/env.js';
 import AppError from '../../errors/AppError.js';
+import {
+  interpretTransactionQuery,
+  resolveGatewayBaseUrl,
+  type GatewayQueryOutcome,
+} from './sslcommerz.gateway.js';
 
 export interface SslCommerzSessionParams {
   tranId: string;
@@ -34,13 +39,16 @@ export interface SslCommerzValidationResult {
   [key: string]: unknown;
 }
 
+/**
+ * Sandbox-only gateway selection. Production always resolves to the Sandbox
+ * gateway; a local override is honored outside production for loopback hosts
+ * only (mock gateway in automated tests).
+ */
 function getBaseUrl(): string {
-  if (env.SSLCOMMERZ_API_BASE_URL) {
-    return env.SSLCOMMERZ_API_BASE_URL.replace(/\/+$/, '');
-  }
-  return env.SSLCOMMERZ_IS_LIVE
-    ? 'https://securepay.sslcommerz.com'
-    : 'https://sandbox.sslcommerz.com';
+  return resolveGatewayBaseUrl({
+    nodeEnv: env.NODE_ENV,
+    overrideUrl: env.SSLCOMMERZ_API_BASE_URL,
+  });
 }
 
 function assertCredentials(): { storeId: string; storePassword: string } {
@@ -159,4 +167,51 @@ export async function validateSslCommerzTransaction(
   }
 
   return data;
+}
+
+/**
+ * Transaction Query by merchant transaction ID
+ * (GET /validator/api/merchantTransIDvalidationAPI.php?tran_id=...).
+ *
+ * Never throws for gateway/network problems: any failure is reported as an
+ * UNKNOWN outcome so callers preserve the current (PENDING) state. Neither the
+ * request URL nor credentials are ever logged.
+ */
+export async function queryTransactionByTranId(
+  tranId: string,
+): Promise<GatewayQueryOutcome> {
+  if (!env.SSLCOMMERZ_STORE_ID || !env.SSLCOMMERZ_STORE_PASSWORD) {
+    return { kind: 'UNKNOWN', reason: 'credentials-not-configured' };
+  }
+
+  const qs = new URLSearchParams({
+    tran_id: tranId,
+    store_id: env.SSLCOMMERZ_STORE_ID,
+    store_passwd: env.SSLCOMMERZ_STORE_PASSWORD,
+    v: '1',
+    format: 'json',
+  });
+
+  let response: Response;
+  try {
+    response = await fetch(
+      `${getBaseUrl()}/validator/api/merchantTransIDvalidationAPI.php?${qs.toString()}`,
+      { method: 'GET', signal: AbortSignal.timeout(10000) },
+    );
+  } catch {
+    return { kind: 'UNKNOWN', reason: 'gateway-unreachable' };
+  }
+
+  if (!response.ok) {
+    return { kind: 'UNKNOWN', reason: `gateway-http-${response.status}` };
+  }
+
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    return { kind: 'UNKNOWN', reason: 'gateway-invalid-json' };
+  }
+
+  return interpretTransactionQuery(tranId, body);
 }

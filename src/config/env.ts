@@ -54,6 +54,19 @@ const rawBackendUrl =
     : getOptionalEnv('BACKEND_URL', `http://localhost:${process.env.PORT ?? 5000}`) ||
       `http://localhost:${process.env.PORT ?? 5000}`;
 
+// CleanBangla supports the SSLCOMMERZ Sandbox gateway only. There is no live
+// payment switch; these notices never include credentials or URLs.
+if (getOptionalEnv('SSLCOMMERZ_IS_LIVE').toLowerCase() === 'true') {
+  console.warn(
+    '[payment] SSLCOMMERZ_IS_LIVE is not supported and is ignored. The Sandbox gateway is always used.',
+  );
+}
+if (NODE_ENV === 'production' && getOptionalEnv('SSLCOMMERZ_API_BASE_URL')) {
+  console.warn(
+    '[payment] SSLCOMMERZ_API_BASE_URL is ignored in production. The Sandbox gateway is always used.',
+  );
+}
+
 export const env = {
   PORT: Number(getOptionalEnv('PORT', '5000') || 5000),
   NODE_ENV,
@@ -83,12 +96,9 @@ export const env = {
     NODE_ENV === 'production'
       ? getEnv('SSLCOMMERZ_STORE_PASSWORD')
       : getOptionalEnv('SSLCOMMERZ_STORE_PASSWORD'),
-  SSLCOMMERZ_IS_LIVE: getOptionalEnv('SSLCOMMERZ_IS_LIVE') === 'true',
-  SSLCOMMERZ_API_BASE_URL:
-    getOptionalEnv(
-      'SSLCOMMERZ_API_BASE_URL',
-      'https://sandbox.sslcommerz.com',
-    ) || 'https://sandbox.sslcommerz.com',
+  // Raw override (no default). Whether it is honored is decided by
+  // resolveGatewayBaseUrl(): never in production, loopback hosts only elsewhere.
+  SSLCOMMERZ_API_BASE_URL: getOptionalEnv('SSLCOMMERZ_API_BASE_URL'),
   GEMINI_API_KEY: getOptionalEnv('GEMINI_API_KEY'),
   GEMINI_MODEL:
     getOptionalEnv('GEMINI_MODEL', 'gemini-2.5-flash') || 'gemini-2.5-flash',
