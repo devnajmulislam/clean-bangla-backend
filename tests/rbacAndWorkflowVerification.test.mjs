@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -11,6 +12,8 @@ const loadDist = (relPath) =>
   import(pathToFileURL(path.join(backendRoot, relPath)).href);
 
 const { default: AppError } = await loadDist('dist/errors/AppError.js');
+const { default: app } = await loadDist('dist/app.js');
+const { env } = await loadDist('dist/config/env.js');
 const { authorize } = await loadDist('dist/middlewares/auth.js');
 const { createRateLimiter } = await loadDist('dist/middlewares/rateLimit.js');
 const { default: globalErrorHandler } = await loadDist(
@@ -221,4 +224,68 @@ test('CRUD and AI workflow validation schemas enforce strict input contracts', (
       .success,
     true,
   );
+});
+
+test('Express CORS allows Idempotency-Key header for cross-origin pickup requests while blocking untrusted origins and unauthenticated POSTs', async () => {
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    // Trusted origin preflight requesting Content-Type, Authorization, and Idempotency-Key
+    const preflightRes = await fetch(`${baseUrl}/api/v1/collection-requests`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: env.FRONTEND_URL,
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers':
+          'authorization,content-type,idempotency-key',
+      },
+    });
+    assert.equal(preflightRes.status, 204);
+    assert.equal(
+      preflightRes.headers.get('access-control-allow-origin'),
+      env.FRONTEND_URL,
+    );
+    const allowedHeaders = (
+      preflightRes.headers.get('access-control-allow-headers') ?? ''
+    )
+      .toLowerCase()
+      .split(',')
+      .map((h) => h.trim());
+    assert.equal(allowedHeaders.includes('authorization'), true);
+    assert.equal(allowedHeaders.includes('content-type'), true);
+    assert.equal(allowedHeaders.includes('idempotency-key'), true);
+
+    // Untrusted origin never receives an echoing Access-Control-Allow-Origin header
+    const evilPreflight = await fetch(`${baseUrl}/api/v1/collection-requests`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://untrusted.example.com',
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'idempotency-key',
+      },
+    });
+    assert.notEqual(
+      evilPreflight.headers.get('access-control-allow-origin'),
+      'https://untrusted.example.com',
+    );
+
+    // Unauthenticated POST still fails with 401
+    const unauthPost = await fetch(`${baseUrl}/api/v1/collection-requests`, {
+      method: 'POST',
+      headers: {
+        Origin: env.FRONTEND_URL,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': '12345678-abcd-ef01',
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(unauthPost.status, 401);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
