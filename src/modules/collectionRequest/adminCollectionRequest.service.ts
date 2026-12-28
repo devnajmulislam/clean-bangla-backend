@@ -230,10 +230,53 @@ function toAdminDTO(
   };
 }
 
-export const listAdminRequests = async (
+export interface ListAdminRequestsDeps {
+  findCustomerIdsByName: (
+    nameRegex: RegExp,
+    options: AdminScopeOptions,
+  ) => Promise<mongoose.Types.ObjectId[]>;
+  findRequests: (
+    filter: Record<string, unknown>,
+    sortBy: ListAdminRequestsQuery['sortBy'],
+    sortDirection: 1 | -1,
+    skip: number,
+    limit: number,
+  ) => Promise<ICollectionRequest[]>;
+  countDocuments: (filter: Record<string, unknown>) => Promise<number>;
+  fetchUserSummaries: (
+    ids: mongoose.Types.ObjectId[],
+  ) => Promise<Map<string, SafeUserSummary>>;
+}
+
+const defaultListAdminRequestsDeps: ListAdminRequestsDeps = {
+  async findCustomerIdsByName(nameRegex, options) {
+    const userFilter: Record<string, unknown> = { name: nameRegex };
+    if (options.isDemoOnly) {
+      userFilter.isDemo = true;
+    }
+    const matchedUsers = await getDb()
+      .collection('users')
+      .find(userFilter, { projection: { _id: 1 } })
+      .toArray();
+    return matchedUsers.map((doc) => doc._id as mongoose.Types.ObjectId);
+  },
+  async findRequests(filter, sortBy, sortDirection, skip, limit) {
+    return CollectionRequest.find(filter)
+      .sort({ [sortBy]: sortDirection })
+      .skip(skip)
+      .limit(limit);
+  },
+  async countDocuments(filter) {
+    return CollectionRequest.countDocuments(filter);
+  },
+  fetchUserSummaries,
+};
+
+export async function listAdminRequestsWithDeps(
   query: ListAdminRequestsQuery,
   options: AdminScopeOptions = {},
-) => {
+  deps: ListAdminRequestsDeps = defaultListAdminRequestsDeps,
+) {
   const scopeFilter: Record<string, unknown> = options.isDemoOnly
     ? { isDemo: true }
     : {};
@@ -250,11 +293,21 @@ export const listAdminRequests = async (
       'operator ID',
     );
   }
-  if (query.search) {
-    filter.requestNumber = new RegExp(
-      query.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
-      'i',
+  const trimmedSearch = query.search?.trim();
+  if (trimmedSearch) {
+    const escapedSearch = trimmedSearch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const searchRegex = new RegExp(escapedSearch, 'i');
+    const matchedCustomerIds = await deps.findCustomerIdsByName(
+      searchRegex,
+      options,
     );
+    const searchConditions: Array<Record<string, unknown>> = [
+      { requestNumber: searchRegex },
+    ];
+    if (matchedCustomerIds.length > 0) {
+      searchConditions.push({ customerId: { $in: matchedCustomerIds } });
+    }
+    filter.$or = searchConditions;
   }
   if (query.startDate || query.endDate) {
     const dateFilter: Record<string, Date> = {};
@@ -264,25 +317,28 @@ export const listAdminRequests = async (
   }
 
   const skip = (query.page - 1) * query.limit;
-  const sortDirection = query.sortOrder === 'asc' ? 1 : -1;
+  const sortDirection: 1 | -1 = query.sortOrder === 'asc' ? 1 : -1;
 
   const [docs, total, totalAll, requestedCount, approvedCount, completedCount] =
     await Promise.all([
-      CollectionRequest.find(filter)
-        .sort({ [query.sortBy]: sortDirection })
-        .skip(skip)
-        .limit(query.limit),
-      CollectionRequest.countDocuments(filter),
-      CollectionRequest.countDocuments(scopeFilter),
-      CollectionRequest.countDocuments({
+      deps.findRequests(
+        filter,
+        query.sortBy,
+        sortDirection,
+        skip,
+        query.limit,
+      ),
+      deps.countDocuments(filter),
+      deps.countDocuments(scopeFilter),
+      deps.countDocuments({
         ...scopeFilter,
         requestStatus: 'REQUESTED',
       }),
-      CollectionRequest.countDocuments({
+      deps.countDocuments({
         ...scopeFilter,
         requestStatus: 'APPROVED',
       }),
-      CollectionRequest.countDocuments({
+      deps.countDocuments({
         ...scopeFilter,
         requestStatus: 'COMPLETED',
       }),
@@ -293,7 +349,7 @@ export const listAdminRequests = async (
     userIds.push(doc.customerId);
     if (doc.assignedOperatorId) userIds.push(doc.assignedOperatorId);
   }
-  const userMap = await fetchUserSummaries(userIds);
+  const userMap = await deps.fetchUserSummaries(userIds);
 
   return {
     data: docs.map((d) => toAdminDTO(d, userMap)),
@@ -310,7 +366,12 @@ export const listAdminRequests = async (
       completedCount,
     },
   };
-};
+}
+
+export const listAdminRequests = async (
+  query: ListAdminRequestsQuery,
+  options: AdminScopeOptions = {},
+) => listAdminRequestsWithDeps(query, options, defaultListAdminRequestsDeps);
 
 export const getAdminRequestById = async (
   requestId: string,

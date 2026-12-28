@@ -22,11 +22,20 @@ import type {
   SchedulePickupInput,
 } from './operatorCollectionRequest.validation.js';
 
+export interface OperatorWasteCategoryStat {
+  categoryName: string;
+  collectedWeight: number;
+  recyclableWeight: number;
+  nonRecyclableWeight: number;
+  itemCount: number;
+}
+
 export interface OperatorDashboardStats {
   totalAssigned: number;
   approved: number;
   scheduled: number;
   collected: number;
+  collectedRequests: number;
   awaitingPayment: number;
   paidAwaitingProcessing: number;
   pendingRequests: number;
@@ -35,6 +44,7 @@ export interface OperatorDashboardStats {
   totalRecyclableWeight: number;
   totalNonRecyclableWeight: number;
   requestsByStatus: Array<{ status: string; count: number }>;
+  wasteCategoryDistribution: OperatorWasteCategoryStat[];
 }
 
 export interface OperatorCollectionRequestDTO {
@@ -182,20 +192,49 @@ function toOperatorDTO(
   };
 }
 
-export const getOperatorDashboardStats = async (
-  operatorId: string,
-): Promise<OperatorDashboardStats> => {
-  const operatorObjectId = parseObjectId(operatorId, 'operator ID');
+export interface GetOperatorDashboardStatsDeps {
+  aggregateStatusCounts: (
+    operatorObjectId: mongoose.Types.ObjectId,
+  ) => Promise<Array<{ _id: string; count: number }>>;
+  aggregateWeights: (
+    operatorObjectId: mongoose.Types.ObjectId,
+  ) => Promise<
+    Array<{
+      _id: null;
+      totalCollectedWeight: number;
+      totalRecyclableWeight: number;
+      totalNonRecyclableWeight: number;
+    }>
+  >;
+  countPaidAwaitingProcessing: (
+    operatorObjectId: mongoose.Types.ObjectId,
+  ) => Promise<number>;
+  aggregateWasteCategories: (
+    operatorObjectId: mongoose.Types.ObjectId,
+  ) => Promise<
+    Array<{
+      _id: string;
+      categoryName: string;
+      collectedWeight: number;
+      recyclableWeight: number;
+      nonRecyclableWeight: number;
+      itemCount: number;
+    }>
+  >;
+}
 
-  const [grouped, weightAgg, paidAwaitingProcessing] = await Promise.all([
-    CollectionRequest.aggregate<{
+const defaultGetOperatorDashboardStatsDeps: GetOperatorDashboardStatsDeps = {
+  async aggregateStatusCounts(operatorObjectId) {
+    return CollectionRequest.aggregate<{
       _id: string;
       count: number;
     }>([
       { $match: { assignedOperatorId: operatorObjectId } },
       { $group: { _id: '$requestStatus', count: { $sum: 1 } } },
-    ]),
-    CollectionRequest.aggregate<{
+    ]);
+  },
+  async aggregateWeights(operatorObjectId) {
+    return CollectionRequest.aggregate<{
       _id: null;
       totalCollectedWeight: number;
       totalRecyclableWeight: number;
@@ -233,18 +272,76 @@ export const getOperatorDashboardStats = async (
           totalNonRecyclableWeight: { $sum: '$nonRecyclableSum' },
         },
       },
-    ]),
-    CollectionRequest.countDocuments({
+    ]);
+  },
+  async countPaidAwaitingProcessing(operatorObjectId) {
+    return CollectionRequest.countDocuments({
       assignedOperatorId: operatorObjectId,
       requestStatus: 'PAID',
       paymentStatus: 'PAID',
-    }),
-  ]);
+    });
+  },
+  async aggregateWasteCategories(operatorObjectId) {
+    return CollectionRequest.aggregate<{
+      _id: string;
+      categoryName: string;
+      collectedWeight: number;
+      recyclableWeight: number;
+      nonRecyclableWeight: number;
+      itemCount: number;
+    }>([
+      {
+        $match: {
+          assignedOperatorId: operatorObjectId,
+          requestStatus: {
+            $in: ['COLLECTED', 'AWAITING_PAYMENT', 'PAID', 'COMPLETED'],
+          },
+        },
+      },
+      { $unwind: '$wasteItems' },
+      {
+        $group: {
+          _id: { $toString: '$wasteItems.categoryId' },
+          categoryName: { $first: '$wasteItems.categoryName' },
+          collectedWeight: {
+            $sum: { $ifNull: ['$wasteItems.actualWeight', 0] },
+          },
+          recyclableWeight: {
+            $sum: { $ifNull: ['$wasteItems.recyclableWeight', 0] },
+          },
+          nonRecyclableWeight: {
+            $sum: { $ifNull: ['$wasteItems.nonRecyclableWeight', 0] },
+          },
+          itemCount: { $sum: 1 },
+        },
+      },
+      { $sort: { collectedWeight: -1, categoryName: 1 } },
+    ]);
+  },
+};
+
+export async function getOperatorDashboardStatsWithDeps(
+  operatorId: string,
+  deps: GetOperatorDashboardStatsDeps = defaultGetOperatorDashboardStatsDeps,
+): Promise<OperatorDashboardStats> {
+  const operatorObjectId = parseObjectId(operatorId, 'operator ID');
+
+  const [grouped, weightAgg, paidAwaitingProcessing, categoryAgg] =
+    await Promise.all([
+      deps.aggregateStatusCounts(operatorObjectId),
+      deps.aggregateWeights(operatorObjectId),
+      deps.countPaidAwaitingProcessing(operatorObjectId),
+      deps.aggregateWasteCategories(operatorObjectId),
+    ]);
 
   const counts = new Map(grouped.map((g) => [g._id, g.count]));
   const totalAssigned = grouped.reduce((sum, g) => sum + g.count, 0);
   const approved = counts.get('APPROVED') ?? 0;
   const scheduled = counts.get('SCHEDULED') ?? 0;
+  const collected = counts.get('COLLECTED') ?? 0;
+  const awaitingPayment = counts.get('AWAITING_PAYMENT') ?? 0;
+  const paid = counts.get('PAID') ?? 0;
+  const completed = counts.get('COMPLETED') ?? 0;
   const round2 = (n: number) => Math.round(n * 100) / 100;
   const weightRow = weightAgg[0] ?? {
     totalCollectedWeight: 0,
@@ -256,11 +353,12 @@ export const getOperatorDashboardStats = async (
     totalAssigned,
     approved,
     scheduled,
-    collected: counts.get('COLLECTED') ?? 0,
-    awaitingPayment: counts.get('AWAITING_PAYMENT') ?? 0,
+    collected,
+    collectedRequests: collected + awaitingPayment + paid + completed,
+    awaitingPayment,
     paidAwaitingProcessing,
     pendingRequests: approved + scheduled,
-    completed: counts.get('COMPLETED') ?? 0,
+    completed,
     totalCollectedWeight: round2(weightRow.totalCollectedWeight),
     totalRecyclableWeight: round2(weightRow.totalRecyclableWeight),
     totalNonRecyclableWeight: round2(weightRow.totalNonRecyclableWeight),
@@ -276,8 +374,23 @@ export const getOperatorDashboardStats = async (
       status,
       count: counts.get(status) ?? 0,
     })),
+    wasteCategoryDistribution: categoryAgg.map((item) => ({
+      categoryName: item.categoryName || 'Unknown Category',
+      collectedWeight: round2(item.collectedWeight),
+      recyclableWeight: round2(item.recyclableWeight),
+      nonRecyclableWeight: round2(item.nonRecyclableWeight),
+      itemCount: item.itemCount,
+    })),
   };
-};
+}
+
+export const getOperatorDashboardStats = async (
+  operatorId: string,
+): Promise<OperatorDashboardStats> =>
+  getOperatorDashboardStatsWithDeps(
+    operatorId,
+    defaultGetOperatorDashboardStatsDeps,
+  );
 
 export const listOperatorRequests = async (
   operatorId: string,
