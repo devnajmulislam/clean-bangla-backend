@@ -130,6 +130,26 @@ function buildAreaKey(name: string, city: string, district: string): string {
   return `${name.trim().toLowerCase()}::${city.trim().toLowerCase()}::${district.trim().toLowerCase()}`;
 }
 
+export function resolveCatalogImageBaseUrl(
+  rawOverride?: string,
+): string {
+  const candidate = rawOverride?.trim();
+  if (candidate) {
+    try {
+      const parsed = new URL(candidate);
+      if (
+        parsed.hostname !== 'localhost' &&
+        parsed.hostname !== '127.0.0.1'
+      ) {
+        return parsed.toString().replace(/\/+$/, '');
+      }
+    } catch {
+      // fall through to deployed production origin
+    }
+  }
+  return DEFAULT_IMAGE_BASE_URL;
+}
+
 export async function runSeedCatalog(
   argvList: string[] = process.argv.slice(2),
 ): Promise<number> {
@@ -143,7 +163,10 @@ export async function runSeedCatalog(
     throw new Error('Database connection is not ready');
   }
 
-  const categories = buildCleanCategories(process.env.FRONTEND_URL);
+  const imageBaseUrl = resolveCatalogImageBaseUrl(
+    process.env.CATALOG_IMAGE_BASE_URL ?? process.env.FRONTEND_URL,
+  );
+  const categories = buildCleanCategories(imageBaseUrl);
 
   const testCategories = await WasteCategory.find({
     name: TEST_FIXTURE_NAME_PATTERN,
